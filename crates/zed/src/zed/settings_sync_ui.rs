@@ -1,108 +1,191 @@
 use std::collections::BTreeMap;
+use std::mem;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use cloud_api_client::{
-    SyncedSettingsErasureScope, SyncedSettingsGroupTarget, SyncedSettingsHost,
-    SyncedSettingsRevision, Timestamp, UpdateSyncedSettingsHostBody,
+    SyncedSettingsErasureScope, SyncedSettingsGroupTarget, SyncedSettingsHost, Timestamp,
+    UpdateSyncedSettingsHostBody,
 };
 use editor::Editor;
-use feature_flags::{FeatureFlagAppExt as _, SettingsSyncFeatureFlag};
+use feature_flags::{FeatureFlagAppExt as _, FeatureFlagViewExt as _, SettingsSyncFeatureFlag};
 use fs::Fs;
 use gpui::{
-    DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Global, PromptLevel, ScrollHandle,
-    Subscription, Task, WeakEntity, WindowHandle, actions,
+    AnyWindowHandle, AsyncApp, DismissEvent, ElementId, Entity, EventEmitter, FocusHandle,
+    Focusable, PromptLevel, ScrollHandle, Stateful, Subscription, Task, WeakEntity, actions,
 };
-
 use settings::SettingsStore;
 use settings_sync::{
-    ConflictBatch, FirstSyncChoice, PendingDecision, SettingsSyncEngine, SyncActivity, SyncOp,
-    SyncedSettingsHistory,
+    Conflict, FirstSyncChoice, PathMap, PauseReason, PendingDecision, SettingsSyncEngine,
+    SyncActivity, SyncOp, SyncedSettingsHistory, SyncedSettingsHosts, set_sync_enabled,
 };
 use time::{OffsetDateTime, UtcOffset};
 use time_format::TimestampFormat;
-use ui::{Modal, ModalFooter, ModalHeader, Section, SectionHeader, prelude::*};
-use workspace::{ModalView, MultiWorkspace, Workspace, with_active_or_new_workspace};
+use ui::{
+    ModalFooter, ModalHeader, Section, SectionHeader, Tooltip, prelude::*, utils::capitalize,
+};
+use workspace::notifications::simple_message_notification::MessageNotification;
+use workspace::{
+    DismissDecision, ModalView, MultiWorkspace, MultiWorkspaceEvent, Workspace,
+    with_active_or_new_workspace,
+};
+
+use super::settings_sync_notifications::{
+    NotificationSlot, dismiss_notification_slot, show_episodic_notification,
+};
 
 actions!(settings_sync, [OpenStatus]);
 
-pub fn init(cx: &mut App) {
-    cx.observe_flag::<SettingsSyncFeatureFlag, _>({
-        let mut registered = false;
-        move |flag, cx| {
-            if registered || !*flag {
-                return;
-            }
-            registered = true;
-            cx.on_action(|_: &OpenStatus, cx| {
-                with_active_or_new_workspace(cx, |workspace, window, cx| {
-                    SettingsSyncStatusModal::toggle(workspace, window, cx);
-                });
-            });
-        }
-    })
-    .detach();
+pub(super) struct SettingsSyncDecisionNotification;
+pub(super) struct SettingsSyncOperationFailedNotification;
 
-    cx.observe_new(|_: &mut Workspace, window, cx| {
-        let Some(window) = window else {
-            return;
-        };
-        if !cx
-            .try_global::<DeferredDecisionModal>()
-            .is_some_and(|deferred| deferred.0)
-        {
-            return;
-        }
-        cx.set_global(DeferredDecisionModal(false));
-        cx.defer_in(window, |workspace, window, cx| {
-            if let Some(engine) = settings_sync::engine(cx) {
-                toggle_decision_modal(workspace, engine, window, cx);
-            }
+pub(super) fn init(cx: &mut App) {
+    cx.on_action(|_: &OpenStatus, cx| {
+        with_active_or_new_workspace(cx, |_, window, cx| {
+            cx.defer_in(window, SettingsSyncStatusModal::open);
         });
-    })
-    .detach();
+    });
 }
 
-pub fn show_decision_modal(engine: Entity<SettingsSyncEngine>, cx: &mut App) {
-    let Some(window) = workspace_window(cx) else {
-        cx.set_global(DeferredDecisionModal(true));
+pub(super) fn open_decision_modal(
+    engine: Entity<SettingsSyncEngine>,
+    window: Option<AnyWindowHandle>,
+    cx: &mut App,
+) {
+    let Some(window) = window.and_then(|window| window.downcast::<MultiWorkspace>()) else {
+        if engine.read(cx).pending_decision().is_some() {
+            show_decision_notification(engine.downgrade(), cx);
+        }
         return;
     };
     cx.defer(move |cx| {
-        window
-            .update(cx, |multi_workspace, window, cx| {
+        let shown = window.update(cx, {
+            let engine = engine.clone();
+            |multi_workspace, window, cx| {
                 multi_workspace
                     .workspace()
                     .clone()
                     .update(cx, |workspace, cx| {
-                        toggle_decision_modal(workspace, engine, window, cx);
+                        show_decision_modal(workspace, engine, window, cx)
                     });
-            })
-            .ok();
+            }
+        });
+        if shown.is_err() && engine.read(cx).pending_decision().is_some() {
+            show_decision_notification(engine.downgrade(), cx);
+        }
     });
 }
 
-pub fn format_sync_value(value: &serde_json::Value) -> String {
-    util::truncate_and_trailoff(&value.to_string(), MAX_VALUE_CHARS)
+pub(super) fn format_conflict(conflict: &Conflict) -> String {
+    let kept = match &conflict.remote {
+        Some(value) => format!("kept {}", format_full_value(value)),
+        None => String::from("removed"),
+    };
+    let changed_by = conflict
+        .changed_by
+        .as_ref()
+        .map(|host| format!(" (changed on {host})"))
+        .unwrap_or_default();
+    let yours = match &conflict.local {
+        Some(value) => format!("yours was {}", format_full_value(value)),
+        None => String::from("you had it unset"),
+    };
+    format!("{kept}{changed_by}; {yours}")
 }
 
-const MAX_VALUE_CHARS: usize = 80;
+pub(super) fn show_operation_failure(error: &anyhow::Error, cx: &mut App) {
+    log::error!("settings sync: {error:#}");
+    let message = format!("Settings sync: {error:#}");
+    show_episodic_notification::<SettingsSyncOperationFailedNotification, _>(
+        NotificationSlot::OperationFailed,
+        cx,
+        move |cx| {
+            let message = message.clone();
+            cx.new(|cx| {
+                MessageNotification::new(message.clone(), cx)
+                    .show_suppress_button(false)
+                    .copy_text(message)
+            })
+        },
+    );
+}
+
 const PRIVACY_POLICY_URL: &str = "https://zed.dev/privacy-policy";
+const CONSENT_SYSTEM_ID_DISCLOSURE: &str = "Zed identifies this device by its existing \
+    per-machine system ID, the same ID used for telemetry and client-ban enforcement.";
 
-struct DeferredDecisionModal(bool);
-
-impl Global for DeferredDecisionModal {}
-
-fn workspace_window(cx: &App) -> Option<WindowHandle<MultiWorkspace>> {
-    cx.active_window()
-        .and_then(|window| window.downcast::<MultiWorkspace>())
-        .or_else(|| {
-            cx.windows()
-                .into_iter()
-                .find_map(|window| window.downcast::<MultiWorkspace>())
-        })
+#[derive(Clone)]
+struct GroupChoice {
+    target: SyncedSettingsGroupTarget,
+    label: SharedString,
+    confirmation_question: String,
 }
 
-fn toggle_decision_modal(
+struct FirstSyncOption {
+    choice: FirstSyncChoice,
+    local_changes: Vec<SharedString>,
+    remote_changes: Vec<SharedString>,
+}
+
+struct Confirmation {
+    message: String,
+    detail: String,
+    confirm: &'static str,
+}
+
+fn format_full_value(value: &serde_json::Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+}
+
+fn format_optional_value(value: Option<&serde_json::Value>, empty: &str) -> String {
+    value.map_or_else(|| String::from(empty), format_full_value)
+}
+
+fn format_changes(ops: &[SyncOp], previous: &PathMap) -> Vec<SharedString> {
+    ops.iter()
+        .map(|op| {
+            SharedString::from(match op {
+                SyncOp::Set { path, value } => {
+                    let value = format_full_value(value);
+                    match previous.get(path).map(format_full_value) {
+                        Some(previous_value) => {
+                            format!("change {path}: {previous_value} → {value}")
+                        }
+                        None => format!("add {path} = {value}"),
+                    }
+                }
+                SyncOp::Delete { path } => {
+                    let previous_value = previous
+                        .get(path)
+                        .map(format_full_value)
+                        .unwrap_or_default();
+                    format!("remove {path} (was {previous_value})")
+                }
+            })
+        })
+        .collect::<Vec<_>>()
+}
+
+fn show_decision_notification(engine: WeakEntity<SettingsSyncEngine>, cx: &mut App) {
+    show_episodic_notification::<SettingsSyncDecisionNotification, _>(
+        NotificationSlot::Decision,
+        cx,
+        move |cx| {
+            let engine = engine.clone();
+            cx.new(|cx| {
+                MessageNotification::new("Settings sync is waiting for your choice", cx)
+                    .show_suppress_button(false)
+                    .primary_message("Review")
+                    .primary_on_click(move |window, cx| {
+                        if let Some(engine) = engine.upgrade() {
+                            open_decision_modal(engine, Some(window.window_handle()), cx);
+                        }
+                    })
+            })
+        },
+    );
+}
+
+fn show_decision_modal(
     workspace: &mut Workspace,
     engine: Entity<SettingsSyncEngine>,
     window: &mut Window,
@@ -115,32 +198,181 @@ fn toggle_decision_modal(
     {
         return;
     }
-    workspace.toggle_modal(window, cx, |_, cx| {
-        SettingsSyncDecisionModal::new(engine, cx)
+    let status_modal = workspace.active_modal::<SettingsSyncStatusModal>(cx);
+    if workspace.has_active_modal(window, cx) && status_modal.is_none() {
+        show_decision_notification(engine.downgrade(), cx);
+        return;
+    }
+    if let Some(error) = status_modal.and_then(|modal| modal.read(cx).operation_error.clone()) {
+        show_operation_failure(&anyhow::Error::msg(error), cx);
+    }
+    dismiss_notification_slot(NotificationSlot::Decision, cx);
+    workspace.toggle_modal(window, cx, |window, cx| {
+        SettingsSyncDecisionModal::new(engine, window, cx)
     });
 }
 
-fn set_sync_enabled(enabled: bool, cx: &mut App) -> Task<Result<()>> {
-    let written = settings::update_settings_file_with_completion(
-        <dyn Fs>::global(cx),
-        cx,
-        move |content, _| {
-            content.settings_sync.get_or_insert_default().enabled = Some(enabled);
-        },
-    );
-    cx.background_spawn(async move {
-        written
-            .await
-            .context("the settings file write was dropped")?
-            .context("writing settings_sync.enabled to the settings file")
-    })
+fn watch_exclusions<M: 'static>(
+    cx: &mut Context<M>,
+    exclusions: impl Fn(&mut M) -> &mut Vec<String> + 'static,
+) -> (Vec<String>, Subscription) {
+    let subscription = cx.observe_global::<SettingsStore>(move |modal, cx| {
+        *exclusions(modal) = settings_sync::effective_exclusions(cx);
+        cx.notify();
+    });
+    (settings_sync::effective_exclusions(cx), subscription)
 }
 
-fn format_op(op: &SyncOp) -> String {
-    match op {
-        SyncOp::Set { path, value } => format!("set {path} = {value}"),
-        SyncOp::Delete { path } => format!("remove {path}"),
+fn finish_operation<M: 'static>(
+    modal: &WeakEntity<M>,
+    error: Option<anyhow::Error>,
+    cx: &mut AsyncApp,
+    show_in_modal: impl FnOnce(&mut M, Option<SharedString>, &mut Context<M>),
+) {
+    let message = error
+        .as_ref()
+        .map(|error| SharedString::from(capitalize(&format!("{error:#}"))));
+    let shown = modal
+        .update(cx, |modal, cx| show_in_modal(modal, message, cx))
+        .is_ok();
+    if let Some(error) = error {
+        if shown {
+            log::error!("settings sync: {error:#}");
+        } else {
+            cx.update(|cx| show_operation_failure(&error, cx));
+        }
     }
+}
+
+fn hosts_by_group(hosts: &[SyncedSettingsHost]) -> BTreeMap<&str, Vec<&SyncedSettingsHost>> {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for host in hosts {
+        groups.entry(host.group_id.as_str()).or_default().push(host);
+    }
+    groups
+}
+
+fn group_label(hosts: &[&SyncedSettingsHost]) -> String {
+    hosts
+        .iter()
+        .map(|host| host.label.as_str())
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
+fn build_group_choices(
+    hosts: &[SyncedSettingsHost],
+    exclude_group_id: Option<&str>,
+    verb: &str,
+    new_group_label: &'static str,
+    new_group_question: &'static str,
+) -> Vec<GroupChoice> {
+    let groups = hosts_by_group(hosts)
+        .into_iter()
+        .filter(|(group_id, _)| exclude_group_id != Some(*group_id))
+        .map(|(group_id, group_hosts)| {
+            let last_synced = group_hosts
+                .iter()
+                .filter_map(|host| host.last_synced_at)
+                .max_by_key(|time| time.0);
+            (group_id, group_label(&group_hosts), last_synced)
+        })
+        .collect::<Vec<_>>();
+    let mut choices = groups
+        .iter()
+        .enumerate()
+        .map(|(index, (group_id, labels, last_synced_at))| {
+            let same_labels = groups
+                .iter()
+                .filter(|(_, other, _)| other == labels)
+                .count();
+            let (label, confirmation_question) = if same_labels == 1 {
+                (
+                    format!("{verb} {labels}"),
+                    format!("Move this device to sync with {labels}?"),
+                )
+            } else {
+                let position = groups
+                    .iter()
+                    .take(index)
+                    .filter(|(_, other, _)| other == labels)
+                    .count()
+                    + 1;
+                let last_synced = format_last_synced(last_synced_at.as_ref());
+                (
+                    format!("{verb} group {position} of {same_labels}, {last_synced}: {labels}"),
+                    format!("Move this device to group {position} of {same_labels} ({labels})?"),
+                )
+            };
+            GroupChoice {
+                target: SyncedSettingsGroupTarget::Existing {
+                    group_id: String::from(*group_id),
+                },
+                label: SharedString::from(label),
+                confirmation_question,
+            }
+        })
+        .collect::<Vec<_>>();
+    choices.push(GroupChoice {
+        target: SyncedSettingsGroupTarget::New,
+        label: SharedString::from(new_group_label),
+        confirmation_question: String::from(new_group_question),
+    });
+    choices
+}
+
+fn render_group_choices<V: 'static>(
+    id_prefix: &'static str,
+    choices: &[GroupChoice],
+    disabled: bool,
+    cx: &mut Context<V>,
+    on_select: impl Fn(&mut V, GroupChoice, &mut Window, &mut Context<V>) + Clone + 'static,
+) -> Div {
+    v_flex()
+        .gap_1()
+        .children(choices.iter().enumerate().map(|(index, choice)| {
+            let choice = choice.clone();
+            let on_select = on_select.clone();
+            let text = choice.label.clone();
+            sync_button(
+                (id_prefix, index),
+                text.clone(),
+                ButtonStyle::Outlined,
+                disabled,
+                cx,
+                move |view, window, cx| {
+                    on_select(view, choice.clone(), window, cx);
+                },
+            )
+            .full_width()
+            .truncate(true)
+            .tooltip(Tooltip::text(text))
+        }))
+}
+
+fn sync_button<V: 'static>(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    style: ButtonStyle,
+    disabled: bool,
+    cx: &mut Context<V>,
+    on_click: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+) -> Button {
+    Button::new(id, label)
+        .style(style)
+        .disabled(disabled)
+        .on_click(cx.listener(move |view, _, window, cx| on_click(view, window, cx)))
+}
+
+fn small_button<V: 'static>(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    disabled: bool,
+    cx: &mut Context<V>,
+    on_click: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+) -> Button {
+    sync_button(id, label, ButtonStyle::Outlined, disabled, cx, on_click)
+        .label_size(LabelSize::Small)
 }
 
 fn format_timestamp(timestamp: OffsetDateTime) -> String {
@@ -158,194 +390,320 @@ fn format_cloud_timestamp(timestamp: &Timestamp) -> String {
         .unwrap_or_else(|_| timestamp.0.to_rfc3339())
 }
 
-fn render_ops(title: &'static str, ops: &[SyncOp], cx: &App) -> impl IntoElement {
+fn format_last_synced(last_synced_at: Option<&Timestamp>) -> String {
+    match last_synced_at {
+        Some(time) => format!("last synced {}", format_cloud_timestamp(time)),
+        None => String::from("never synced"),
+    }
+}
+
+fn muted_label(text: impl Into<SharedString>) -> Label {
+    Label::new(text).size(LabelSize::Small).color(Color::Muted)
+}
+
+fn modal_shell(id: &'static str, width: Rems, window: &Window, cx: &App) -> Stateful<Div> {
+    let margin = window.client_inset().unwrap_or_default() * 2. + px(20.);
+    let viewport = window.viewport_size();
+    let rem_size = window.rem_size();
+    v_flex()
+        .id(id)
+        .elevation_3(cx)
+        .w(width
+            .to_pixels(rem_size)
+            .min((viewport.width - margin).max(px(0.))))
+        .max_h((viewport.height - margin - rems(5.).to_pixels(rem_size)).max(px(0.)))
+        .overflow_hidden()
+        .debug_selector(|| String::from(id))
+}
+
+fn modal_body(id: &'static str, scroll_handle: &ScrollHandle, cx: &App) -> Stateful<Div> {
+    v_flex()
+        .id(id)
+        .flex_1()
+        .w_full()
+        .min_h(rems(4.))
+        .gap(DynamicSpacing::Base08.rems(cx))
+        .overflow_y_scroll()
+        .track_scroll(scroll_handle)
+}
+
+fn render_errors(
+    errors: impl IntoIterator<Item = SharedString>,
+    cx: &App,
+) -> Option<Stateful<Div>> {
+    let errors = errors
+        .into_iter()
+        .map(|error| Label::new(error).size(LabelSize::Small).color(Color::Error))
+        .collect::<Vec<_>>();
+    (!errors.is_empty()).then(|| {
+        v_flex()
+            .id("settings-sync-errors")
+            .max_h(rems(8.))
+            .overflow_y_scroll()
+            .px(DynamicSpacing::Base12.rems(cx))
+            .pb(DynamicSpacing::Base08.rems(cx))
+            .debug_selector(|| String::from("settings-sync-errors"))
+            .children(errors)
+    })
+}
+
+fn unavailable_text(loading: bool) -> &'static str {
+    if loading {
+        "Loading…"
+    } else {
+        "Not available"
+    }
+}
+
+fn render_changes(title: &'static str, changes: &[SharedString], cx: &App) -> impl IntoElement {
     v_flex()
         .gap_0p5()
-        .child(Label::new(title).size(LabelSize::Small).color(Color::Muted))
-        .when(ops.is_empty(), |container| {
+        .child(muted_label(title))
+        .when(changes.is_empty(), |container| {
             container.child(Label::new("No changes").size(LabelSize::Small))
         })
-        .children(ops.iter().map(|op| {
-            Label::new(format_op(op))
+        .children(changes.iter().map(|change| {
+            Label::new(change.clone())
                 .size(LabelSize::Small)
                 .buffer_font(cx)
         }))
 }
 
-fn render_property(name: &'static str, value: impl Into<SharedString>) -> impl IntoElement {
-    render_property_element(name, Label::new(value).size(LabelSize::Small))
-}
-
-fn render_property_element(name: &'static str, value: impl IntoElement) -> impl IntoElement {
+fn render_property(name: &'static str, value: impl Into<SharedString>) -> Div {
     h_flex()
         .gap_2()
         .items_start()
+        .child(div().w(rems(9.)).flex_none().child(muted_label(name)))
         .child(
             div()
-                .w(rems(9.))
-                .flex_none()
-                .child(Label::new(name).size(LabelSize::Small).color(Color::Muted)),
+                .flex_1()
+                .min_w_0()
+                .child(Label::new(value).size(LabelSize::Small)),
         )
-        .child(div().flex_1().min_w_0().child(value))
 }
 
-fn render_exclusions(exclusions: &[String]) -> AnyElement {
-    let Some((last, others)) = exclusions.split_last() else {
-        return render_property("Excluded settings", "None").into_any_element();
-    };
-    let patterns = others
-        .iter()
-        .map(|pattern| format!("{pattern},"))
-        .chain([last.clone()])
-        .map(|pattern| Label::new(pattern).size(LabelSize::Small));
-    render_property_element(
-        "Excluded settings",
-        h_flex().flex_wrap().gap_x_1p5().children(patterns),
-    )
-    .into_any_element()
-}
-
-struct FirstSyncOption {
-    choice: FirstSyncChoice,
-    local_changes: Vec<SyncOp>,
-    remote_changes: Vec<SyncOp>,
+fn render_exclusions(exclusions: &[String]) -> impl IntoElement {
+    v_flex()
+        .gap_1()
+        .debug_selector(|| String::from("settings-sync-exclusions"))
+        .child(render_property("Excluded settings", exclusions.join("\n")))
+        .child(muted_label(
+            "Built-in exclusions also apply inside platform, release channel, and profile override scopes.",
+        ))
 }
 
 struct SettingsSyncDecisionModal {
     engine: Entity<SettingsSyncEngine>,
     decision: Option<PendingDecision>,
     first_sync_options: Vec<FirstSyncOption>,
+    selected_first_sync_choice: Option<FirstSyncChoice>,
     exclusions: Vec<String>,
+    host_label: String,
     focus_handle: FocusHandle,
     scroll_handle: ScrollHandle,
+    preview_scroll_handle: ScrollHandle,
     error: Option<SharedString>,
+    turn_off_failed: bool,
     operation_in_flight: bool,
-    operation_task: Task<()>,
+    accepting_consent: bool,
+    dismissing_for_hidden_workspace: bool,
     _engine_subscription: Subscription,
     _settings_subscription: Subscription,
+    _workspace_subscription: Option<Subscription>,
 }
 
 impl SettingsSyncDecisionModal {
-    fn new(engine: Entity<SettingsSyncEngine>, cx: &mut Context<Self>) -> Self {
-        let engine_subscription = cx.observe(&engine, |modal, engine, cx| {
+    fn new(
+        engine: Entity<SettingsSyncEngine>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let engine_subscription = cx.observe_in(&engine, window, |modal, engine, window, cx| {
             if engine.read(cx).pending_decision().is_none() {
                 cx.emit(DismissEvent);
             } else {
-                modal.refresh(cx);
+                modal.refresh(window, cx);
+                cx.notify();
             }
         });
-        let settings_subscription =
-            cx.observe_global::<SettingsStore>(|modal, cx| modal.refresh(cx));
+        let (exclusions, settings_subscription) =
+            watch_exclusions(cx, |modal: &mut Self| &mut modal.exclusions);
+        cx.on_release(|modal, cx| {
+            if modal.engine.read(cx).pending_decision().is_some() {
+                show_decision_notification(modal.engine.downgrade(), cx);
+            }
+        })
+        .detach();
+        let workspace_subscription =
+            window
+                .root::<MultiWorkspace>()
+                .flatten()
+                .map(|multi_workspace| {
+                    cx.subscribe(&multi_workspace, |modal, _, event, cx| {
+                        if let MultiWorkspaceEvent::ActiveWorkspaceChanged { .. } = event {
+                            modal.dismissing_for_hidden_workspace = true;
+                            cx.emit(DismissEvent);
+                        }
+                    })
+                });
         let mut modal = Self {
             engine,
             decision: None,
             first_sync_options: Vec::new(),
-            exclusions: Vec::new(),
+            selected_first_sync_choice: None,
+            exclusions,
+            host_label: settings_sync::default_host_label(),
             focus_handle: cx.focus_handle(),
             scroll_handle: ScrollHandle::new(),
+            preview_scroll_handle: ScrollHandle::new(),
             error: None,
+            turn_off_failed: false,
             operation_in_flight: false,
-            operation_task: Task::ready(()),
+            accepting_consent: false,
+            dismissing_for_hidden_workspace: false,
             _engine_subscription: engine_subscription,
             _settings_subscription: settings_subscription,
+            _workspace_subscription: workspace_subscription,
         };
-        modal.refresh(cx);
+        modal.refresh(window, cx);
         modal
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
-        let engine = self.engine.read(cx);
-        let exclusions = engine.effective_exclusions(cx);
-        let decision = engine.pending_decision().cloned();
-        if exclusions != self.exclusions {
-            self.exclusions = exclusions;
-            cx.notify();
-        }
-        if decision == self.decision {
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let decision = self.engine.read(cx).pending_decision();
+        if decision == self.decision.as_ref() {
             return;
         }
+        let had_decision = self.decision.is_some();
+        let variant_changed = match (&self.decision, decision) {
+            (Some(previous), Some(current)) => {
+                mem::discriminant(previous) != mem::discriminant(current)
+            }
+            (previous, current) => previous.is_some() != current.is_some(),
+        };
+        if variant_changed {
+            self.error = None;
+            self.turn_off_failed = false;
+        }
+        let decision = decision.cloned();
         self.first_sync_options = match &decision {
             Some(PendingDecision::FirstSync(preview)) => preview
                 .choices()
                 .into_iter()
-                .map(|choice| FirstSyncOption {
-                    choice,
-                    local_changes: preview.local_changes(choice),
-                    remote_changes: preview.remote_changes(choice),
+                .map(|choice| {
+                    let (local_changes, remote_changes) = preview.changes(choice);
+                    FirstSyncOption {
+                        choice,
+                        local_changes: format_changes(&local_changes, &preview.local),
+                        remote_changes: format_changes(&remote_changes, &preview.remote),
+                    }
                 })
-                .collect(),
+                .collect::<Vec<_>>(),
             _ => Vec::new(),
         };
+        self.selected_first_sync_choice = self
+            .selected_first_sync_choice
+            .filter(|selected| {
+                self.first_sync_options
+                    .iter()
+                    .any(|option| option.choice == *selected)
+            })
+            .or_else(|| self.first_sync_options.first().map(|option| option.choice));
         self.decision = decision;
-        self.error = None;
+        if had_decision {
+            window.focus(&self.focus_handle, cx);
+        }
         cx.notify();
     }
 
-    fn cancel(&mut self, _: &menu::Cancel, _: &mut Window, cx: &mut Context<Self>) {
+    fn cancel(&mut self, _: &menu::Cancel, _window: &mut Window, cx: &mut Context<Self>) {
         cx.emit(DismissEvent);
     }
 
-    fn decline_consent(&mut self, cx: &mut Context<Self>) {
-        let written = set_sync_enabled(false, cx);
-        let engine = self.engine.clone();
-        let task = cx.spawn(async move |_, cx| {
-            written.await?;
-            engine.update(cx, |engine, cx| engine.clear_pending_decision(cx));
-            anyhow::Ok(())
-        });
-        self.track_operation(task, cx);
+    fn turn_off(&mut self, cx: &mut Context<Self>) {
+        if self.operation_in_flight {
+            return;
+        }
+        let task = set_sync_enabled(false, <dyn Fs>::global(cx), cx);
+        self.track_operation(task, true, cx);
     }
 
     fn accept_consent(&mut self, cx: &mut Context<Self>) {
+        if self.operation_in_flight {
+            return;
+        }
+        let Some(PendingDecision::Consent { account_id }) = self.decision else {
+            return;
+        };
         let task = self
             .engine
-            .update(cx, |engine, cx| engine.accept_consent(cx));
-        self.track_operation(task, cx);
+            .update(cx, |engine, cx| engine.accept_consent(account_id, cx));
+        self.accepting_consent = true;
+        self.track_operation(task, false, cx);
     }
 
     fn join_group(&mut self, target: SyncedSettingsGroupTarget, cx: &mut Context<Self>) {
+        if self.operation_in_flight || self.engine.read(cx).membership_change_in_flight() {
+            return;
+        }
         let Some(PendingDecision::JoinGroup { account_id, .. }) = self.decision else {
             return;
         };
-        let label = settings_sync::default_host_label();
+        let label = self.host_label.clone();
         let task = self.engine.update(cx, |engine, cx| {
             engine.join_group(account_id, target, label, cx)
         });
-        self.track_operation(task, cx);
+        self.track_operation(task, false, cx);
+    }
+
+    fn select_first_sync_choice(&mut self, choice: FirstSyncChoice, cx: &mut Context<Self>) {
+        if self.selected_first_sync_choice != Some(choice)
+            && self
+                .first_sync_options
+                .iter()
+                .any(|option| option.choice == choice)
+        {
+            self.selected_first_sync_choice = Some(choice);
+            cx.notify();
+        }
     }
 
     fn choose_first_sync(&mut self, choice: FirstSyncChoice, cx: &mut Context<Self>) {
+        if self.operation_in_flight {
+            return;
+        }
         let Some(PendingDecision::FirstSync(preview)) = self.decision.clone() else {
             return;
         };
         self.engine.update(cx, |engine, cx| {
             engine.choose_first_sync(preview, choice, cx)
         });
-        cx.emit(DismissEvent);
     }
 
-    fn track_operation<T: 'static>(&mut self, task: Task<Result<T>>, cx: &mut Context<Self>) {
+    fn track_operation<T: 'static>(
+        &mut self,
+        task: Task<Result<T>>,
+        is_turn_off: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.operation_in_flight = true;
         self.error = None;
-        self.operation_task = cx.spawn(async move |modal, cx| {
-            let result = task.await;
-            modal
-                .update(cx, |modal, cx| {
-                    modal.operation_in_flight = false;
-                    if let Err(error) = result {
-                        modal.error = Some(SharedString::from(format!("{error:#}")));
-                    }
-                    cx.notify();
-                })
-                .ok();
-        });
+        self.turn_off_failed = false;
+        cx.spawn(async move |modal, cx| {
+            let error = task.await.err();
+            finish_operation(&modal, error, cx, move |modal, error, cx| {
+                modal.operation_in_flight = false;
+                modal.accepting_consent = false;
+                modal.turn_off_failed = is_turn_off && error.is_some();
+                modal.error = error;
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
     fn render_consent(&self, cx: &mut Context<Self>) -> (ModalHeader, Section, AnyElement) {
-        let header = ModalHeader::new()
-            .headline("Enable Settings Sync")
-            .show_dismiss_button(true);
         let asked_again = self
             .engine
             .read(cx)
@@ -354,59 +712,59 @@ impl SettingsSyncDecisionModal {
         let section = Section::new()
             .when(asked_again, |section| {
                 section.child(Label::new(
-                    "Settings sync asks again because the synced settings were erased from \
-                     Zed Cloud, or this device was moved to another sync group or removed \
-                     from its group.",
+                    "Settings sync asks again because the cloud copy was erased, or this device was moved to another sync group.",
                 ))
             })
             .child(Label::new(
-                "Settings sync uploads your settings.json, minus excluded settings, to Zed Cloud, \
-                 where it is stored under your Zed account and synced to the other devices in \
-                 this device's sync group.",
+                "Settings sync uploads your settings.json, minus excluded settings, to Zed Cloud, where it is stored under your Zed account and synced to the other devices in this device's sync group.",
             ))
             .child(Label::new(
-                "Your settings may contain values you consider sensitive, such as server \
-                 addresses, file paths, or tokens. Add their JSON pointers, such as \
-                 \"/lsp/rust-analyzer/initialization_options\", to settings_sync.exclude to \
-                 keep them on this device.",
+                "Your settings may contain values you consider sensitive, such as server addresses, file paths, or tokens. Add their JSON pointers, such as \"/lsp/rust-analyzer/initialization_options\", to settings_sync.exclude to keep them on this device.",
             ))
-            .child(Label::new(
-                "Secrets stored in your system keychain are never synced.",
-            ))
-            .child(Label::new(
-                "Zed identifies this device by its existing per-machine system ID, \
-                 the same ID that telemetry uses.",
-            ))
-            .child(render_exclusions(&self.exclusions))
+            .child(Label::new("Secrets stored in your system keychain are never synced."))
+            .child(div().debug_selector(|| String::from(CONSENT_SYSTEM_ID_DISCLOSURE)).child(Label::new(CONSENT_SYSTEM_ID_DISCLOSURE)))
             .child(
                 h_flex().child(
                     Button::new("settings-sync-privacy-policy", "Privacy Policy")
                         .style(ButtonStyle::Subtle)
-                        .end_icon(
-                            Icon::new(IconName::ArrowUpRight)
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted),
-                        )
+                        .end_icon(Icon::new(IconName::ArrowUpRight).size(IconSize::XSmall).color(Color::Muted))
                         .on_click(|_, _, cx| cx.open_url(PRIVACY_POLICY_URL)),
                 ),
-            );
+            )
+            .child(render_exclusions(&self.exclusions));
         let buttons = h_flex()
             .gap_2()
             .child(
-                Button::new("settings-sync-consent-cancel", "Cancel")
-                    .style(ButtonStyle::Filled)
-                    .disabled(self.operation_in_flight)
-                    .on_click(cx.listener(|modal, _, _, cx| modal.decline_consent(cx))),
+                div()
+                    .debug_selector(|| String::from("settings-sync-consent-cancel"))
+                    .child(sync_button(
+                        "settings-sync-consent-cancel",
+                        "Cancel",
+                        ButtonStyle::Filled,
+                        self.operation_in_flight,
+                        cx,
+                        |_, _, cx| cx.emit(DismissEvent),
+                    )),
             )
             .child(
-                Button::new("settings-sync-consent-enable", "Enable Settings Sync")
-                    .style(ButtonStyle::Filled)
-                    .loading(self.operation_in_flight)
-                    .disabled(self.operation_in_flight)
-                    .on_click(cx.listener(|modal, _, _, cx| modal.accept_consent(cx))),
+                sync_button(
+                    "settings-sync-consent-enable",
+                    "Enable Settings Sync",
+                    ButtonStyle::Filled,
+                    self.operation_in_flight,
+                    cx,
+                    |modal, _, cx| modal.accept_consent(cx),
+                )
+                .loading(self.accepting_consent),
             )
             .into_any_element();
-        (header, section, buttons)
+        (
+            ModalHeader::new()
+                .headline("Enable Settings Sync")
+                .show_dismiss_button(true),
+            section,
+            buttons,
+        )
     }
 
     fn render_join_group(
@@ -414,124 +772,88 @@ impl SettingsSyncDecisionModal {
         hosts: &[SyncedSettingsHost],
         cx: &mut Context<Self>,
     ) -> (ModalHeader, Section, AnyElement) {
-        let mut groups = BTreeMap::<String, (Vec<String>, Option<Timestamp>)>::new();
-        for host in hosts {
-            let (labels, last_synced_at) = groups.entry(host.group_id.clone()).or_default();
-            labels.push(host.label.clone());
-            if let Some(time) = host.last_synced_at
-                && last_synced_at.is_none_or(|latest| latest.0 < time.0)
-            {
-                *last_synced_at = Some(time);
-            }
-        }
-        let groups = groups
-            .into_iter()
-            .map(|(group_id, (labels, last_synced_at))| {
-                (group_id, labels.join(" + "), last_synced_at)
-            })
-            .collect::<Vec<_>>();
-        let description = if groups.is_empty() {
-            "No other device of your account syncs settings yet. \
-             Start a sync group for this device."
+        let choices = build_group_choices(hosts, None, "Sync with", "Start a New Sync Group", "");
+        let description = if choices.len() == 1 {
+            "No other device of your account syncs settings yet. Start a sync group for this device."
         } else {
-            "Settings sync already runs on other devices of your account. \
-             Choose which devices this one syncs with."
+            "Settings sync already runs on other devices of your account. Choose which devices this one syncs with."
         };
-        let header = ModalHeader::new()
-            .headline("Choose a Sync Group")
-            .description(description)
-            .show_dismiss_button(true);
-        let this_label = settings_sync::default_host_label();
-        let mut section = Section::new().child(
-            Label::new(format!(
-                "Your other devices will list this device as \"{this_label}\". \
-                 You can rename it later in the settings sync status."
-            ))
-            .size(LabelSize::Small)
-            .color(Color::Muted),
-        );
-        for (ix, (group_id, labels, last_synced_at)) in groups.iter().enumerate() {
-            let same_labels = groups
-                .iter()
-                .filter(|(_, other_labels, _)| other_labels == labels)
-                .count();
-            let text = if same_labels == 1 {
-                format!("Sync with {labels}")
-            } else {
-                let position = groups[..ix]
-                    .iter()
-                    .filter(|(_, other_labels, _)| other_labels == labels)
-                    .count()
-                    + 1;
-                let last_synced = last_synced_at
-                    .as_ref()
-                    .map(|time| {
-                        let time = format_cloud_timestamp(time);
-                        format!("last synced {time}")
-                    })
-                    .unwrap_or_else(|| String::from("never synced"));
-                format!("Sync with {labels} ({position} of {same_labels}), {last_synced}")
-            };
-            let group_id = group_id.clone();
-            section = section.child(
-                Button::new(("settings-sync-join-group", ix), text)
-                    .style(ButtonStyle::Outlined)
-                    .full_width()
-                    .disabled(self.operation_in_flight)
-                    .on_click(cx.listener(move |modal, _, _, cx| {
-                        modal.join_group(
-                            SyncedSettingsGroupTarget::Existing {
-                                group_id: group_id.clone(),
-                            },
-                            cx,
-                        );
-                    })),
-            );
-        }
-        section = section.child(
-            Button::new("settings-sync-new-group", "Start a New Sync Group")
-                .style(ButtonStyle::Outlined)
-                .full_width()
-                .disabled(self.operation_in_flight)
-                .on_click(cx.listener(|modal, _, _, cx| {
-                    modal.join_group(SyncedSettingsGroupTarget::New, cx);
-                })),
-        );
-        let footer = if self.operation_in_flight {
-            Label::new("Joining…")
-                .size(LabelSize::Small)
-                .color(Color::Muted)
-                .into_any_element()
-        } else {
-            div().into_any_element()
-        };
-        (header, section, footer)
+        let disabled =
+            self.operation_in_flight || self.engine.read(cx).membership_change_in_flight();
+        let this_label = &self.host_label;
+        let section = Section::new()
+            .child(Label::new(description).color(Color::Muted))
+            .child(muted_label(format!(
+                "Your other devices will list this device as \"{this_label}\". You can rename it later in the settings sync status."
+            )))
+            .child(render_group_choices("settings-sync-join-group", &choices, disabled, cx, |modal, choice, _, cx| {
+                modal.join_group(choice.target, cx);
+            }));
+        (
+            ModalHeader::new()
+                .headline("Choose a Sync Group")
+                .show_dismiss_button(true),
+            section,
+            self.render_turn_off(cx),
+        )
     }
 
     fn render_first_sync(&self, cx: &mut Context<Self>) -> (ModalHeader, Section, AnyElement) {
-        let empty_group = matches!(
-            &self.decision,
-            Some(PendingDecision::FirstSync(preview)) if preview.remote_version.is_none()
-        );
-        let header = if empty_group {
-            ModalHeader::new()
-                .headline("Upload Your Settings")
-                .description(
-                    "This sync group has no settings yet. \
-                 Nothing is uploaded until you review and confirm what this device uploads.",
-                )
+        let empty_group = matches!(&self.decision, Some(PendingDecision::FirstSync(preview)) if preview.remote_version.is_none());
+        let (headline, description) = if empty_group {
+            (
+                "Upload Your Settings",
+                "This sync group has no cloud copy yet. Nothing is uploaded until you review and confirm what this device uploads.",
+            )
         } else {
-            ModalHeader::new()
-                .headline("Combine Your Settings")
-                .description(
-                    "Both this device and Zed Cloud have settings. \
-                 Nothing changes until you choose how to combine them.",
-                )
+            (
+                "Combine Your Settings",
+                "Both this device and Zed Cloud have settings. Nothing changes until you choose how to combine them.",
+            )
+        };
+        let selected_option = self
+            .selected_first_sync_choice
+            .and_then(|choice| {
+                self.first_sync_options
+                    .iter()
+                    .find(|option| option.choice == choice)
+            })
+            .or_else(|| self.first_sync_options.first());
+        let mut section = Section::new().child(Label::new(description).color(Color::Muted));
+        if self.first_sync_options.len() > 1 {
+            let selected_choice = selected_option.map(|option| option.choice);
+            let choice_buttons =
+                self.first_sync_options
+                    .iter()
+                    .enumerate()
+                    .map(|(index, option)| {
+                        let choice = option.choice;
+                        let label = match choice {
+                            FirstSyncChoice::Merge => "Merge",
+                            FirstSyncChoice::ReplaceLocal => "Keep Cloud",
+                            FirstSyncChoice::ReplaceRemote => "Keep Local",
+                        };
+                        let style = if selected_choice == Some(choice) {
+                            ButtonStyle::Filled
+                        } else {
+                            ButtonStyle::Outlined
+                        };
+                        sync_button(
+                            ("settings-sync-first-sync-choice", index),
+                            label,
+                            style,
+                            self.operation_in_flight,
+                            cx,
+                            move |modal, _, cx| {
+                                modal.select_first_sync_choice(choice, cx);
+                            },
+                        )
+                    });
+            section = section.child(h_flex().gap_1().flex_wrap().children(choice_buttons));
         }
-        .show_dismiss_button(true);
-        let mut section = Section::new();
-        for (ix, option) in self.first_sync_options.iter().enumerate() {
-            let (title, description) = match option.choice {
+        if let Some(option) = selected_option {
+            let choice = option.choice;
+            let (title, description) = match choice {
                 FirstSyncChoice::ReplaceRemote if empty_group => (
                     "Upload This Device's Settings",
                     "Start this sync group with this device's settings.",
@@ -542,17 +864,18 @@ impl SettingsSyncDecisionModal {
                 ),
                 FirstSyncChoice::ReplaceLocal => (
                     "Replace This Device's Settings",
-                    "Use the cloud settings on this device. Excluded settings stay as they are.",
+                    "Use the cloud copy on this device. Excluded settings stay as they are.",
                 ),
                 FirstSyncChoice::ReplaceRemote => (
-                    "Replace Cloud Settings",
+                    "Replace Cloud Copy",
                     "Upload this device's settings, replacing what your other devices sync.",
                 ),
             };
-            let choice = option.choice;
+            let show_local = !option.local_changes.is_empty() || option.remote_changes.is_empty();
+            let show_remote = !option.remote_changes.is_empty() || option.local_changes.is_empty();
             section = section.child(
                 v_flex()
-                    .gap_1()
+                    .gap_2()
                     .p_2()
                     .rounded_sm()
                     .border_1()
@@ -560,34 +883,68 @@ impl SettingsSyncDecisionModal {
                     .child(
                         h_flex()
                             .justify_between()
+                            .flex_wrap()
                             .gap_2()
-                            .child(Label::new(title))
-                            .child(
-                                Button::new(("settings-sync-first-sync", ix), "Choose")
-                                    .style(ButtonStyle::Filled)
-                                    .on_click(cx.listener(move |modal, _, _, cx| {
-                                        modal.choose_first_sync(choice, cx);
-                                    })),
-                            ),
+                            .child(div().flex_1().min_w_0().child(Label::new(title)))
+                            .child(sync_button(
+                                "settings-sync-first-sync-choose",
+                                "Choose",
+                                ButtonStyle::Filled,
+                                self.operation_in_flight,
+                                cx,
+                                move |modal, _, cx| modal.choose_first_sync(choice, cx),
+                            )),
                     )
+                    .child(muted_label(description))
                     .child(
-                        Label::new(description)
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    )
-                    .child(render_ops(
-                        "Changes to this device's settings.json:",
-                        &option.local_changes,
-                        cx,
-                    ))
-                    .child(render_ops(
-                        "Changes to the cloud copy:",
-                        &option.remote_changes,
-                        cx,
-                    )),
+                        v_flex()
+                            .id("settings-sync-first-sync-preview")
+                            .debug_selector(|| String::from("settings-sync-first-sync-preview"))
+                            .max_h(rems(20.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.preview_scroll_handle)
+                            .gap_2()
+                            .when(show_local, |preview| {
+                                preview.child(render_changes(
+                                    "Changes to this device's settings.json:",
+                                    &option.local_changes,
+                                    cx,
+                                ))
+                            })
+                            .when(show_remote, |preview| {
+                                preview.child(render_changes(
+                                    "Changes to the cloud copy:",
+                                    &option.remote_changes,
+                                    cx,
+                                ))
+                            }),
+                    ),
             );
         }
-        (header, section, div().into_any_element())
+        (
+            ModalHeader::new()
+                .headline(headline)
+                .show_dismiss_button(true),
+            section,
+            self.render_turn_off(cx),
+        )
+    }
+
+    fn render_turn_off(&self, cx: &mut Context<Self>) -> AnyElement {
+        h_flex()
+            .gap_2()
+            .when(self.operation_in_flight, |footer| {
+                footer.child(muted_label("Working…"))
+            })
+            .child(sync_button(
+                "settings-sync-turn-off",
+                "Turn Off Settings Sync",
+                ButtonStyle::Outlined,
+                self.operation_in_flight,
+                cx,
+                |modal, _, cx| modal.turn_off(cx),
+            ))
+            .into_any_element()
     }
 }
 
@@ -599,55 +956,86 @@ impl Focusable for SettingsSyncDecisionModal {
     }
 }
 
-impl ModalView for SettingsSyncDecisionModal {}
-
-impl Render for SettingsSyncDecisionModal {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let max_height = window.viewport_size().height - px(200.);
-        let (header, section, end_slot) = match self.decision.clone() {
-            Some(PendingDecision::Consent) | None => self.render_consent(cx),
-            Some(PendingDecision::JoinGroup { hosts, .. }) => self.render_join_group(&hosts, cx),
-            Some(PendingDecision::FirstSync(_)) => self.render_first_sync(cx),
-        };
-        v_flex()
-            .id("settings-sync-decision-modal")
-            .key_context("SettingsSyncDecisionModal")
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::cancel))
-            .elevation_3(cx)
-            .w(rems(36.))
-            .max_h(max_height)
-            .overflow_hidden()
-            .child(
-                Modal::new("settings-sync-decision", Some(self.scroll_handle.clone()))
-                    .header(header)
-                    .section(section)
-                    .footer(
-                        ModalFooter::new()
-                            .start_slot::<Label>(self.error.clone().map(|error| {
-                                Label::new(error).size(LabelSize::Small).color(Color::Error)
-                            }))
-                            .end_slot(end_slot),
-                    ),
+impl ModalView for SettingsSyncDecisionModal {
+    fn on_before_dismiss(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> DismissDecision {
+        if self.dismissing_for_hidden_workspace || self.turn_off_failed {
+            return DismissDecision::Dismiss(true);
+        }
+        if matches!(self.decision, Some(PendingDecision::Consent { .. }))
+            && matches!(
+                self.engine.read(cx).pending_decision(),
+                Some(PendingDecision::Consent { .. })
             )
+        {
+            self.turn_off(cx);
+            return DismissDecision::Pending;
+        }
+        DismissDecision::Dismiss(true)
     }
 }
 
-struct Confirmation {
-    message: String,
-    detail: String,
-    confirm: &'static str,
+impl Render for SettingsSyncDecisionModal {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (header, section, end_slot) = match &self.decision {
+            Some(PendingDecision::Consent { .. }) | None => self.render_consent(cx),
+            Some(PendingDecision::JoinGroup { hosts, .. }) => self.render_join_group(hosts, cx),
+            Some(PendingDecision::FirstSync(_)) => self.render_first_sync(cx),
+        };
+        let width = if matches!(self.decision, Some(PendingDecision::FirstSync(_))) {
+            rems(44.)
+        } else {
+            rems(36.)
+        };
+        modal_shell("settings-sync-decision-modal", width, window, cx)
+            .key_context("SettingsSyncDecisionModal")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::cancel))
+            .child(header)
+            .child(
+                modal_body("settings-sync-decision-body", &self.scroll_handle, cx).child(section),
+            )
+            .children(render_errors(self.error.clone(), cx))
+            .child(ModalFooter::new().end_slot(end_slot))
+    }
+}
+
+fn engine_can_restore_history(engine: &SettingsSyncEngine, cx: &App) -> bool {
+    let activity = engine.activity(cx);
+    (activity == SyncActivity::On || activity == SyncActivity::Failing)
+        && !engine.update_required_notified()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct LoadedFor {
-    account_id: Option<u64>,
+struct HostsLoadedFor {
+    account_id: Option<u32>,
     group_id: Option<String>,
-    server_version: Option<u64>,
     hosts_revision: u64,
 }
 
-impl LoadedFor {
+impl HostsLoadedFor {
+    fn current(engine: &Entity<SettingsSyncEngine>, cx: &App) -> Self {
+        let engine = engine.read(cx);
+        Self {
+            account_id: engine.account_id(),
+            group_id: engine.state().and_then(|state| state.group_id.clone()),
+            hosts_revision: engine.hosts_revision(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HistoryLoadedFor {
+    account_id: Option<u32>,
+    group_id: Option<String>,
+    server_version: Option<u64>,
+    feature_enabled: bool,
+}
+
+impl HistoryLoadedFor {
     fn current(engine: &Entity<SettingsSyncEngine>, cx: &App) -> Self {
         let engine = engine.read(cx);
         Self {
@@ -657,44 +1045,57 @@ impl LoadedFor {
                 .state()
                 .and_then(|state| state.base.as_ref())
                 .map(|base| base.server_version),
-            hosts_revision: engine.hosts_revision(),
+            feature_enabled: cx.has_flag::<SettingsSyncFeatureFlag>(),
         }
     }
 }
 
 struct SettingsSyncStatusModal {
     engine: Entity<SettingsSyncEngine>,
-    workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
     scroll_handle: ScrollHandle,
+    conflicts_scroll_handle: ScrollHandle,
     label_editor: Entity<Editor>,
-    hosts: Option<Vec<SyncedSettingsHost>>,
-    hosts_account_id: Option<u64>,
+    hosts: Option<SyncedSettingsHosts>,
     history: Option<SyncedSettingsHistory>,
-    loaded_for: Option<LoadedFor>,
-    load_error: Option<SharedString>,
+    observed_account_id: Option<u32>,
+    exclusions: Vec<String>,
+    hosts_loaded_for: Option<HostsLoadedFor>,
+    history_loaded_for: Option<HistoryLoadedFor>,
+    hosts_failed_for: Option<HostsLoadedFor>,
+    history_failed_for: Option<HistoryLoadedFor>,
+    hosts_load_error: Option<SharedString>,
+    history_load_error: Option<SharedString>,
     operation_error: Option<SharedString>,
-    loading: bool,
+    last_websocket_connected: bool,
+    hosts_loading: bool,
+    history_loading: bool,
     operation_in_flight: bool,
-    load_task: Task<()>,
-    operation_task: Task<()>,
+    hosts_task: Task<()>,
+    history_task: Task<()>,
     _engine_subscription: Subscription,
+    _flag_subscription: Subscription,
+    _settings_subscription: Subscription,
+    _workspace_subscription: Option<Subscription>,
 }
 
 impl SettingsSyncStatusModal {
-    fn toggle(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    fn open(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+        if let Some(modal) = workspace.active_modal::<Self>(cx) {
+            let focus_handle = modal.focus_handle(cx);
+            if !focus_handle.contains_focused(window, cx) {
+                window.focus(&focus_handle, cx);
+            }
+            return;
+        }
         let Some(engine) = settings_sync::engine(cx) else {
             return;
         };
-        let workspace_handle = cx.weak_entity();
-        workspace.toggle_modal(window, cx, |window, cx| {
-            Self::new(engine, workspace_handle, window, cx)
-        });
+        workspace.toggle_modal(window, cx, |window, cx| Self::new(engine, window, cx));
     }
 
     fn new(
         engine: Entity<SettingsSyncEngine>,
-        workspace: WeakEntity<Workspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -704,74 +1105,180 @@ impl SettingsSyncStatusModal {
             editor
         });
         let engine_subscription = cx.observe_in(&engine, window, |modal, _, window, cx| {
-            if !modal.loading
-                && !modal.operation_in_flight
-                && modal.loaded_for != Some(LoadedFor::current(&modal.engine, cx))
-            {
-                modal.reload(window, cx);
-            }
+            modal.reload_if_needed(window, cx);
             cx.notify();
         });
+        let flag_subscription =
+            cx.observe_flag::<SettingsSyncFeatureFlag, _>(window, |_, modal, window, cx| {
+                modal.reload_if_needed(window, cx);
+                cx.notify();
+            });
+        let (exclusions, settings_subscription) =
+            watch_exclusions(cx, |modal: &mut Self| &mut modal.exclusions);
+        let workspace_subscription =
+            window
+                .root::<MultiWorkspace>()
+                .flatten()
+                .map(|multi_workspace| {
+                    cx.subscribe(&multi_workspace, |_, _, event, cx| {
+                        if let MultiWorkspaceEvent::ActiveWorkspaceChanged { .. } = event {
+                            cx.emit(DismissEvent);
+                        }
+                    })
+                });
+        engine.update(cx, |engine, cx| engine.ensure_state_loaded(cx));
+        let (observed_account_id, last_websocket_connected) = {
+            let engine = engine.read(cx);
+            (engine.account_id(), engine.is_websocket_connected())
+        };
         let mut modal = Self {
             engine,
-            workspace,
             focus_handle: cx.focus_handle(),
             scroll_handle: ScrollHandle::new(),
+            conflicts_scroll_handle: ScrollHandle::new(),
             label_editor,
             hosts: None,
-            hosts_account_id: None,
             history: None,
-            loaded_for: None,
-            load_error: None,
+            observed_account_id,
+            exclusions,
+            hosts_loaded_for: None,
+            history_loaded_for: None,
+            hosts_failed_for: None,
+            history_failed_for: None,
+            hosts_load_error: None,
+            history_load_error: None,
             operation_error: None,
-            loading: false,
+            last_websocket_connected,
+            hosts_loading: false,
+            history_loading: false,
             operation_in_flight: false,
-            load_task: Task::ready(()),
-            operation_task: Task::ready(()),
+            hosts_task: Task::ready(()),
+            history_task: Task::ready(()),
             _engine_subscription: engine_subscription,
+            _flag_subscription: flag_subscription,
+            _settings_subscription: settings_subscription,
+            _workspace_subscription: workspace_subscription,
         };
         modal.reload(window, cx);
         modal
     }
 
+    fn sync_account(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let current_account_id = self.engine.read(cx).account_id();
+        if current_account_id == self.observed_account_id {
+            return false;
+        }
+        self.observed_account_id = current_account_id;
+        self.hosts = None;
+        self.history = None;
+        self.hosts_loaded_for = None;
+        self.history_loaded_for = None;
+        self.hosts_failed_for = None;
+        self.history_failed_for = None;
+        self.hosts_load_error = None;
+        self.history_load_error = None;
+        self.operation_error = None;
+        self.hosts_loading = false;
+        self.history_loading = false;
+        self.hosts_task = Task::ready(());
+        self.history_task = Task::ready(());
+        self.label_editor.update(cx, |editor, cx| {
+            if !editor.text(cx).is_empty() {
+                editor.set_text(String::new(), window, cx);
+            }
+        });
+        true
+    }
+
+    fn reload_if_needed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_account(window, cx);
+        let websocket_connected = self.engine.read(cx).is_websocket_connected();
+        let websocket_reconnected = !self.last_websocket_connected && websocket_connected;
+        self.last_websocket_connected = websocket_connected;
+        if websocket_reconnected {
+            self.hosts_loaded_for = None;
+            self.history_loaded_for = None;
+            self.hosts_failed_for = None;
+            self.history_failed_for = None;
+            self.hosts_loading = false;
+            self.history_loading = false;
+            self.hosts_task = Task::ready(());
+            self.history_task = Task::ready(());
+        }
+        if self.operation_in_flight {
+            return;
+        }
+        let hosts_target = HostsLoadedFor::current(&self.engine, cx);
+        if (hosts_target.account_id.is_none() || !self.hosts_loading)
+            && self.hosts_loaded_for.as_ref() != Some(&hosts_target)
+            && self.hosts_failed_for.as_ref() != Some(&hosts_target)
+        {
+            self.reload_hosts(window, cx);
+        }
+        let history_target = HistoryLoadedFor::current(&self.engine, cx);
+        if ((!history_target.feature_enabled || history_target.account_id.is_none())
+            || !self.history_loading)
+            && self.history_loaded_for.as_ref() != Some(&history_target)
+            && self.history_failed_for.as_ref() != Some(&history_target)
+        {
+            self.reload_history(window, cx);
+        }
+    }
+
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_account(window, cx);
+        self.reload_hosts(window, cx);
+        self.reload_history(window, cx);
+    }
+
+    fn reload_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sync_account(window, cx) {
+            self.reload(window, cx);
+            return;
+        }
+        let requested_for = HostsLoadedFor::current(&self.engine, cx);
+        if requested_for.account_id.is_none() {
+            self.hosts_loaded_for = Some(requested_for);
+            self.hosts_failed_for = None;
+            self.hosts_loading = false;
+            self.hosts_task = Task::ready(());
+            self.hosts_load_error = None;
+            self.set_hosts(None, window, cx);
+            cx.notify();
+            return;
+        }
         let hosts = self.engine.update(cx, |engine, cx| engine.list_hosts(cx));
-        let history = self.engine.update(cx, |engine, cx| engine.list_history(cx));
-        let requested_for = LoadedFor::current(&self.engine, cx);
-        self.loaded_for = Some(requested_for.clone());
-        self.loading = true;
-        self.load_task = cx.spawn_in(window, async move |modal, cx| {
-            let (hosts, history) = futures::join!(hosts, history);
+        self.hosts_failed_for = None;
+        self.hosts_loading = true;
+        self.hosts_task = cx.spawn_in(window, async move |modal, cx| {
+            let hosts = hosts.await;
             modal
                 .update_in(cx, |modal, window, cx| {
-                    modal.loading = false;
-                    if LoadedFor::current(&modal.engine, cx) != requested_for {
+                    modal.hosts_loading = false;
+                    if modal.sync_account(window, cx) {
                         modal.reload(window, cx);
                         return;
                     }
-                    let mut errors = Vec::new();
+                    if HostsLoadedFor::current(&modal.engine, cx) != requested_for {
+                        modal.reload_hosts(window, cx);
+                        return;
+                    }
                     match hosts {
                         Ok(hosts) => {
-                            modal.hosts_account_id = Some(hosts.account_id);
-                            modal.set_hosts(hosts.hosts, window, cx);
+                            modal.hosts_loaded_for = Some(requested_for);
+                            modal.hosts_failed_for = None;
+                            modal.set_hosts(Some(hosts), window, cx);
+                            modal.hosts_load_error = None;
                         }
                         Err(error) => {
-                            modal.hosts = None;
-                            modal.hosts_account_id = None;
-                            errors.push(format!("Could not load devices: {error:#}"));
+                            modal.hosts_loaded_for = None;
+                            modal.hosts_failed_for = Some(requested_for);
+                            modal.set_hosts(None, window, cx);
+                            modal.hosts_load_error = Some(SharedString::from(format!(
+                                "Could not load devices: {error:#}"
+                            )));
                         }
                     }
-                    match history {
-                        Ok(history) => {
-                            modal.history = Some(history);
-                        }
-                        Err(error) => {
-                            modal.history = None;
-                            errors.push(format!("Could not load history: {error:#}"));
-                        }
-                    }
-                    modal.load_error =
-                        (!errors.is_empty()).then(|| SharedString::from(errors.join("\n")));
                     cx.notify();
                 })
                 .ok();
@@ -779,25 +1286,143 @@ impl SettingsSyncStatusModal {
         cx.notify();
     }
 
+    fn reload_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sync_account(window, cx) {
+            self.reload(window, cx);
+            return;
+        }
+        let requested_for = HistoryLoadedFor::current(&self.engine, cx);
+        if !requested_for.feature_enabled || requested_for.account_id.is_none() {
+            self.history_loaded_for = Some(requested_for);
+            self.history_failed_for = None;
+            self.history_loading = false;
+            self.history_task = Task::ready(());
+            self.history_load_error = None;
+            self.history = None;
+            cx.notify();
+            return;
+        }
+        let history = self.engine.update(cx, |engine, cx| engine.list_history(cx));
+        self.history_failed_for = None;
+        self.history_loading = true;
+        self.history_task = cx.spawn_in(window, async move |modal, cx| {
+            let history = history.await;
+            modal
+                .update_in(cx, |modal, window, cx| {
+                    modal.history_loading = false;
+                    if modal.sync_account(window, cx) {
+                        modal.reload(window, cx);
+                        return;
+                    }
+                    if HistoryLoadedFor::current(&modal.engine, cx) != requested_for {
+                        modal.reload_history(window, cx);
+                        return;
+                    }
+                    match history {
+                        Ok(history) => {
+                            modal.history_loaded_for = Some(requested_for);
+                            modal.history_failed_for = None;
+                            modal.history = Some(history);
+                            modal.history_load_error = None;
+                        }
+                        Err(error) => {
+                            modal.history_loaded_for = None;
+                            modal.history_failed_for = Some(requested_for);
+                            modal.history = None;
+                            modal.history_load_error = Some(SharedString::from(format!(
+                                "Could not load history: {error:#}"
+                            )));
+                        }
+                    }
+                    cx.notify();
+                })
+                .ok();
+        });
+        cx.notify();
+    }
+
+    fn hosts_for_current_account(&self, cx: &App) -> Option<&SyncedSettingsHosts> {
+        let account_id = self.engine.read(cx).account_id()?;
+        self.hosts
+            .as_ref()
+            .filter(|hosts| hosts.account_id == account_id)
+    }
+
+    fn history_for_current_account(&self, cx: &App) -> Option<&SyncedSettingsHistory> {
+        let account_id = self.engine.read(cx).account_id()?;
+        self.history
+            .as_ref()
+            .filter(|history| history.account_id == account_id)
+    }
+
+    fn can_restore_history(&self, cx: &App) -> bool {
+        let Some(history_state) = self.history_for_current_account(cx) else {
+            return false;
+        };
+        engine_can_restore_history(self.engine.read(cx), cx)
+            && !self.operation_in_flight
+            && !self.history_loading
+            && history_state.group_id.is_some()
+    }
+
+    fn hosts_account_id(&self, cx: &App) -> Option<u32> {
+        Some(self.hosts_for_current_account(cx)?.account_id)
+    }
+
+    fn this_host(&self, cx: &App) -> Option<&SyncedSettingsHost> {
+        let this_system_id = self.engine.read(cx).this_system_id()?;
+        let hosts = &self.hosts_for_current_account(cx)?.hosts;
+        hosts.iter().find(|host| host.system_id == this_system_id)
+    }
+
+    fn current_group_id(&self, cx: &App) -> Option<String> {
+        let engine = self.engine.read(cx);
+        let account_id = engine.account_id()?;
+        if !self.hosts_loading
+            && self.hosts_loaded_for.as_ref().is_some_and(|loaded| {
+                loaded.account_id == Some(account_id)
+                    && loaded.group_id.as_deref()
+                        == engine.state().and_then(|state| state.group_id.as_deref())
+                    && loaded.hosts_revision == engine.hosts_revision()
+            })
+            && let Some(hosts) = self
+                .hosts
+                .as_ref()
+                .filter(|hosts| hosts.account_id == account_id)
+        {
+            let this_system_id = engine.this_system_id()?;
+            return hosts
+                .hosts
+                .iter()
+                .find(|host| host.system_id == this_system_id)
+                .map(|host| host.group_id.clone());
+        }
+        engine
+            .state()
+            .filter(|state| state.user_id == Some(account_id))
+            .and_then(|state| state.group_id.clone())
+    }
+
     fn set_hosts(
         &mut self,
-        hosts: Vec<SyncedSettingsHost>,
+        hosts: Option<SyncedSettingsHosts>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let this_system_id = self.engine.read(cx).this_system_id();
-        let this_label = hosts
-            .iter()
-            .find(|host| Some(&host.system_id) == this_system_id.as_ref())
-            .map(|host| host.label.clone());
-        if let Some(label) = this_label {
-            self.label_editor.update(cx, |editor, cx| {
-                if editor.text(cx).is_empty() {
-                    editor.set_text(label, window, cx);
-                }
-            });
-        }
-        self.hosts = Some(hosts);
+        let previous_label = self.this_host(cx).map(|host| host.label.clone());
+        self.hosts = hosts;
+        let label = self
+            .this_host(cx)
+            .map(|host| host.label.clone())
+            .unwrap_or_default();
+        self.label_editor.update(cx, |editor, cx| {
+            let text = editor.text(cx);
+            if text != label
+                && ((previous_label.is_none() && text.is_empty()) || Some(text) == previous_label)
+            {
+                editor.set_text(label, window, cx);
+            }
+        });
     }
 
     fn cancel(&mut self, _: &menu::Cancel, _: &mut Window, cx: &mut Context<Self>) {
@@ -807,6 +1432,8 @@ impl SettingsSyncStatusModal {
     fn confirm(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
         if self.label_editor.focus_handle(cx).is_focused(window) {
             self.rename_this_device(window, cx);
+        } else {
+            cx.propagate();
         }
     }
 
@@ -821,6 +1448,8 @@ impl SettingsSyncStatusModal {
         if self.operation_in_flight {
             return;
         }
+        self.operation_in_flight = true;
+        self.operation_error = None;
         let answer = confirmation.map(|confirmation| {
             window.prompt(
                 PromptLevel::Warning,
@@ -831,48 +1460,66 @@ impl SettingsSyncStatusModal {
             )
         });
         let engine = self.engine.clone();
-        self.operation_in_flight = true;
-        self.operation_error = None;
-        self.operation_task = cx.spawn_in(window, async move |modal, cx| {
-            let confirmed = match answer {
-                Some(answer) => answer.await.ok() == Some(0),
-                None => true,
-            };
-            let result = if confirmed {
-                Some(engine.update(cx, start).await)
-            } else {
-                None
-            };
+        cx.spawn_in(window, async move |modal, cx| {
+            if let Some(answer) = answer {
+                if answer.await.ok() != Some(0) {
+                    modal
+                        .update_in(cx, |modal, window, cx| {
+                            modal.operation_in_flight = false;
+                            modal.reload_if_needed(window, cx);
+                            cx.notify();
+                        })
+                        .ok();
+                    return;
+                }
+                if modal.upgrade().is_none() {
+                    return;
+                }
+            }
+            let error = engine.update(cx, start).await.err();
+            let had_error = error.is_some();
+            finish_operation(&modal, error, cx, |modal, error, cx| {
+                modal.operation_in_flight = false;
+                modal.operation_error = error;
+                cx.notify();
+            });
             modal
                 .update_in(cx, |modal, window, cx| {
-                    modal.operation_in_flight = false;
-                    match result {
-                        Some(Ok(_)) => modal.reload(window, cx),
-                        Some(Err(error)) => {
-                            modal.operation_error = Some(SharedString::from(format!("{error:#}")));
-                            modal.reload(window, cx);
-                        }
-                        None => {}
+                    if had_error {
+                        modal.reload(window, cx);
+                    } else {
+                        modal.reload_if_needed(window, cx);
                     }
-                    cx.notify();
                 })
                 .ok();
-        });
+        })
+        .detach();
         cx.notify();
     }
 
     fn rename_this_device(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(system_id) = self.engine.read(cx).this_system_id() else {
+        if self.operation_in_flight || self.hosts_loading {
+            return;
+        }
+        let Some(account_id) = self.hosts_account_id(cx) else {
             return;
         };
-        let Some(account_id) = self.hosts_account_id else {
+        let Some(this_host) = self.this_host(cx) else {
             return;
         };
-        let label = self.label_editor.read(cx).text(cx).trim().to_string();
+        let system_id = this_host.system_id.clone();
+        let expected_device_id = this_host.id.clone();
+        let text = self.label_editor.read(cx).text(cx);
+        let label = text.trim().to_string();
         if label.is_empty() {
             self.operation_error = Some(SharedString::from("Enter a name for this device"));
             cx.notify();
             return;
+        }
+        if label != text {
+            self.label_editor.update(cx, |editor, cx| {
+                editor.set_text(label.clone(), window, cx);
+            });
         }
         self.run_operation(None, window, cx, move |engine, cx| {
             engine.update_host(
@@ -881,39 +1528,8 @@ impl SettingsSyncStatusModal {
                 UpdateSyncedSettingsHostBody {
                     label: Some(label),
                     group: None,
-                },
-                cx,
-            )
-        });
-    }
-
-    fn move_host(
-        &mut self,
-        host: SyncedSettingsHost,
-        group_id: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(account_id) = self.hosts_account_id else {
-            return;
-        };
-        let label = &host.label;
-        let confirmation = Confirmation {
-            message: format!("Move {label} to this device's sync group?"),
-            detail: format!(
-                "That device stops syncing with its current group and asks for consent before it \
-                 syncs with this group.{}",
-                self.last_device_note(&host)
-            ),
-            confirm: "Move",
-        };
-        self.run_operation(Some(confirmation), window, cx, move |engine, cx| {
-            engine.update_host(
-                account_id,
-                host.system_id,
-                UpdateSyncedSettingsHostBody {
-                    label: None,
-                    group: Some(SyncedSettingsGroupTarget::Existing { group_id }),
+                    expected_device_id,
+                    expected_current_group_id: None,
                 },
                 cx,
             )
@@ -922,24 +1538,27 @@ impl SettingsSyncStatusModal {
 
     fn move_this_device(
         &mut self,
-        target: SyncedSettingsGroupTarget,
-        target_label: String,
+        choice: GroupChoice,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(account_id) = self.hosts_account_id else {
+        if self.operation_in_flight
+            || self.hosts_loading
+            || self.engine.read(cx).membership_change_in_flight()
+        {
+            return;
+        }
+        let Some(account_id) = self.hosts_account_id(cx) else {
             return;
         };
-        let this_system_id = self.engine.read(cx).this_system_id();
-        let last_device_note = self
-            .hosts
-            .iter()
-            .flatten()
-            .find(|host| Some(&host.system_id) == this_system_id.as_ref())
-            .map(|host| self.last_device_note(host))
-            .unwrap_or_default();
+        let Some(this_host) = self.this_host(cx) else {
+            return;
+        };
+        let expected_device_id = this_host.id.clone();
+        let expected_current_group_id = this_host.group_id.clone();
+        let last_device_note = self.last_device_note(this_host, cx);
         let confirmation = Confirmation {
-            message: format!("Move this device to {target_label}?"),
+            message: choice.confirmation_question,
             detail: format!(
                 "This device stops syncing with its current group. If its settings differ from \
                  the new group's, you choose how to combine them before anything changes.\
@@ -947,25 +1566,15 @@ impl SettingsSyncStatusModal {
             ),
             confirm: "Move",
         };
-        let label = self.label_editor.read(cx).text(cx).trim().to_string();
-        let label = if label.is_empty() {
-            settings_sync::default_host_label()
-        } else {
-            label
-        };
+        let target = choice.target;
         self.run_operation(Some(confirmation), window, cx, move |engine, cx| {
-            engine.join_group(account_id, target, label, cx)
-        });
-    }
-
-    fn revert_conflicts(
-        &mut self,
-        batch: ConflictBatch,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.run_operation(None, window, cx, move |engine, cx| {
-            engine.revert_conflicts(batch, cx)
+            engine.move_current_host(
+                account_id,
+                expected_device_id,
+                expected_current_group_id,
+                target,
+                cx,
+            )
         });
     }
 
@@ -975,7 +1584,10 @@ impl SettingsSyncStatusModal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(account_id) = self.hosts_account_id else {
+        if self.operation_in_flight || self.hosts_loading {
+            return;
+        }
+        let Some(account_id) = self.hosts_account_id(cx) else {
             return;
         };
         let label = &host.label;
@@ -984,29 +1596,31 @@ impl SettingsSyncStatusModal {
             detail: format!(
                 "That device stops syncing until it joins a sync group again. \
                  Its settings file is not changed.{}",
-                self.last_device_note(&host)
+                self.last_device_note(&host, cx)
             ),
             confirm: "Remove",
         };
         self.run_operation(Some(confirmation), window, cx, move |engine, cx| {
-            engine.remove_host(account_id, host.system_id, cx)
+            engine.remove_host(account_id, host.system_id, host.id, host.group_id, cx)
         });
     }
 
-    fn restore_revision(
-        &mut self,
-        revision: SyncedSettingsRevision,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some((account_id, group_id)) = self
-            .history
-            .as_ref()
-            .and_then(|history| Some((history.account_id, history.group_id.clone()?)))
+    fn restore_revision(&mut self, version: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_restore_history(cx) {
+            return;
+        }
+        let Some((account_id, group_id)) =
+            self.history_for_current_account(cx).and_then(|history| {
+                history
+                    .revisions
+                    .iter()
+                    .any(|revision| revision.version == version)
+                    .then_some(())?;
+                Some((history.account_id, history.group_id.clone()?))
+            })
         else {
             return;
         };
-        let version = revision.version;
         let confirmation = Confirmation {
             message: format!("Restore settings from version {version}?"),
             detail: String::from(
@@ -1016,22 +1630,28 @@ impl SettingsSyncStatusModal {
             confirm: "Restore",
         };
         self.run_operation(Some(confirmation), window, cx, move |engine, cx| {
-            engine.restore_revision(revision, account_id, group_id, cx)
+            if !engine_can_restore_history(engine, cx) {
+                return Task::ready(Err(anyhow::anyhow!(
+                    "settings sync is not ready to restore history; restore cancelled"
+                )));
+            }
+            engine.restore_revision(version, account_id, group_id, cx)
         });
     }
 
-    fn last_device_note(&self, host: &SyncedSettingsHost) -> &'static str {
+    fn last_device_note(&self, host: &SyncedSettingsHost, cx: &App) -> &'static str {
         let group_size = self
-            .hosts
-            .iter()
-            .flatten()
+            .hosts_for_current_account(cx)
+            .into_iter()
+            .flat_map(|hosts| &hosts.hosts)
             .filter(|other| other.group_id == host.group_id)
             .count();
         if group_size == 1 {
             " It is the last device in its sync group, so that group's cloud copy and history \
              are deleted."
         } else {
-            ""
+            " If no other device is left in its sync group by then, that group's cloud copy \
+             and history are deleted."
         }
     }
 
@@ -1041,289 +1661,387 @@ impl SettingsSyncStatusModal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let engine = self.engine.read(cx);
-        let Some(account_id) = engine.account_id() else {
-            self.operation_error = Some(SharedString::from(
-                "Sign in to Zed to erase synced settings",
-            ));
+        if self.operation_in_flight {
+            return;
+        }
+        if scope == SyncedSettingsErasureScope::Group
+            && (self.hosts_loading || self.hosts_load_error.is_some())
+        {
+            return;
+        }
+        let Some(account_id) = self.engine.read(cx).account_id() else {
+            self.operation_error = Some(SharedString::from("Sign in to Zed to erase cloud copies"));
             cx.notify();
             return;
         };
-        let expected_group_id = engine.state().and_then(|state| state.group_id.clone());
+        let (expected_group_id, expected_device_id) = match scope {
+            SyncedSettingsErasureScope::Group => {
+                let Some(this_host) = self.this_host(cx) else {
+                    return;
+                };
+                (Some(this_host.group_id.clone()), Some(this_host.id.clone()))
+            }
+            SyncedSettingsErasureScope::Account => (None, None),
+        };
         let confirmation = match scope {
             SyncedSettingsErasureScope::Group => Confirmation {
-                message: String::from("Erase this sync group's settings from Zed Cloud?"),
+                message: String::from("Erase this sync group's cloud copy?"),
                 detail: String::from(
-                    "The synced copy and history of this sync group are deleted. \
-                     Settings sync turns off on this device; your local settings stay in place.",
+                    "The cloud copy and history of this sync group are deleted. \
+                     Settings sync turns off on this device; your local settings stay in place. \
+                     The other devices of this group ask before they sync again, \
+                     and upload their settings again if you accept there.",
                 ),
                 confirm: "Erase",
             },
             SyncedSettingsErasureScope::Account => Confirmation {
-                message: String::from("Erase all your synced settings from Zed Cloud?"),
+                message: String::from("Erase all your cloud copies?"),
                 detail: String::from(
-                    "The synced copies and history of every sync group on your account are deleted. \
-                     Settings sync turns off on this device; your local settings stay in place.",
+                    "The cloud copies and history of every sync group on your account are deleted. \
+                     Settings sync turns off on this device; your local settings stay in place. \
+                     Your other devices ask before they sync again, \
+                     and upload their settings again if you accept there.",
                 ),
                 confirm: "Erase All",
             },
         };
         self.run_operation(Some(confirmation), window, cx, move |engine, cx| {
-            engine.erase_cloud_data(scope, account_id, expected_group_id, cx)
+            engine.erase_cloud_data(scope, account_id, expected_group_id, expected_device_id, cx)
         });
-    }
-
-    fn retry(&mut self, cx: &mut Context<Self>) {
-        self.engine.update(cx, |engine, cx| engine.unpause(cx));
     }
 
     fn set_enabled(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.run_operation(None, window, cx, move |_, cx| set_sync_enabled(enabled, cx));
-    }
-
-    fn review_pending_decision(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let workspace = self.workspace.clone();
-        let engine = self.engine.clone();
-        window.defer(cx, move |window, cx| {
-            workspace
-                .update(cx, |workspace, cx| {
-                    toggle_decision_modal(workspace, engine, window, cx);
-                })
-                .ok();
+        if enabled && !cx.has_flag::<SettingsSyncFeatureFlag>() {
+            return;
+        }
+        self.run_operation(None, window, cx, move |_, cx| {
+            set_sync_enabled(enabled, <dyn Fs>::global(cx), cx)
         });
     }
 
-    fn render_status(&self, cx: &mut Context<Self>) -> Section {
+    fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.operation_in_flight {
+            return;
+        }
+        let feature_enabled = cx.has_flag::<SettingsSyncFeatureFlag>();
+        let activity = self.engine.read(cx).activity(cx);
+        let can_retry_sync = activity == SyncActivity::Failing
+            || activity == SyncActivity::Paused(PauseReason::RepeatedConflicts)
+            || activity == SyncActivity::Paused(PauseReason::PendingPushLimit);
+        if feature_enabled && can_retry_sync {
+            self.engine.update(cx, |engine, cx| engine.retry(cx));
+        }
+        if self.hosts_load_error.is_some() && !self.hosts_loading {
+            self.reload_hosts(window, cx);
+        }
+        if self.history_load_error.is_some() && !self.history_loading {
+            self.reload_history(window, cx);
+        }
+    }
+
+    fn reset_and_reconcile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_operation(None, window, cx, |engine, cx| {
+            engine.reset_pending_pushes_and_reconcile(cx)
+        });
+    }
+
+    fn render_status(&self, feature_enabled: bool, cx: &mut Context<Self>) -> Section {
         let engine = self.engine.read(cx);
-        let status = engine.status().clone();
+        let last_error = engine.status().last_error.clone();
         let activity = engine.activity(cx);
         let has_pending_decision = engine.pending_decision().is_some();
-        let exclusions = engine.effective_exclusions(cx);
-        let group_id = engine.state().and_then(|state| state.group_id.clone());
+        let group_id = self.current_group_id(cx);
         let server_version = engine
             .state()
             .and_then(|state| state.base.as_ref())
             .map(|base| base.server_version);
         let enabled = activity != SyncActivity::Off;
-        let can_retry = matches!(activity, SyncActivity::Paused | SyncActivity::Failing);
+        let can_retry = activity == SyncActivity::Failing
+            || activity == SyncActivity::Paused(PauseReason::RepeatedConflicts)
+            || activity == SyncActivity::Paused(PauseReason::PendingPushLimit);
+        let show_reset =
+            feature_enabled && activity == SyncActivity::Paused(PauseReason::PendingPushLimit);
+        let has_load_error = self.hosts_load_error.is_some() || self.history_load_error.is_some();
+        let live_updates_unavailable =
+            activity == SyncActivity::On && !engine.is_websocket_connected();
         let state = match activity {
             SyncActivity::Off => "Off",
             SyncActivity::FeatureUnavailable => "Not available for this account yet",
             SyncActivity::SignedOut => "Waiting for sign-in",
-            SyncActivity::Paused => "Paused",
+            SyncActivity::Paused(PauseReason::UnverifiableApply) => {
+                "Paused, fix settings.json to resume"
+            }
+            SyncActivity::Paused(PauseReason::RepeatedConflicts) => {
+                "Paused after repeated remote changes"
+            }
+            SyncActivity::Paused(PauseReason::PendingPushLimit) => {
+                "Paused, too many unresolved uploads"
+            }
             SyncActivity::WaitingForDecision => "Waiting for your choice",
             SyncActivity::Failing => "Failing, see the last error",
             SyncActivity::On => "On",
         };
-        let last_synced = status
-            .last_synced_at
+        let last_synced = engine
+            .last_synced_at()
             .map(|time| format_timestamp(OffsetDateTime::from(time)))
             .unwrap_or_else(|| String::from("Not since Zed started"));
         let version = server_version
             .map(|version| version.to_string())
             .unwrap_or_else(|| String::from("Unknown"));
-        let sync_group = match (&group_id, &self.hosts) {
+        let hosts = self.hosts_for_current_account(cx);
+        let sync_group = match (&group_id, hosts) {
             (None, _) => String::from("None"),
-            (Some(group_id), Some(hosts)) => {
-                let labels = hosts
-                    .iter()
-                    .filter(|host| host.group_id == *group_id)
-                    .map(|host| host.label.as_str())
-                    .collect::<Vec<_>>();
-                if labels.is_empty() {
-                    String::from("Joined")
-                } else {
-                    labels.join(", ")
-                }
-            }
-            (Some(_), None) if self.loading => String::from("Loading…"),
-            (Some(_), None) => String::from("Not available"),
+            (Some(group_id), Some(hosts)) => hosts_by_group(&hosts.hosts)
+                .get(group_id.as_str())
+                .map_or_else(
+                    || String::from("Joined"),
+                    |group_hosts| group_label(group_hosts),
+                ),
+            (Some(_), None) => String::from(unavailable_text(self.hosts_loading)),
         };
+        let can_retry_hosts = self.hosts_load_error.is_some() && !self.hosts_loading;
+        let can_retry_history = self.history_load_error.is_some() && !self.history_loading;
+        let retry_disabled = self.operation_in_flight
+            || !((feature_enabled && can_retry) || can_retry_hosts || can_retry_history);
+        let show_toggle = feature_enabled || enabled;
+        let show_retry = (feature_enabled && can_retry) || has_load_error;
+        let show_pending_decision = feature_enabled && has_pending_decision;
+        let show_buttons = show_toggle || show_retry || show_reset || show_pending_decision;
         Section::new()
             .header(SectionHeader::new("Status"))
             .child(render_property("Settings sync", state))
-            .child(render_property("Last synced", last_synced))
-            .child(render_property("Cloud version", version))
-            .child(render_property("Sync group", sync_group))
-            .when_some(status.last_error, |section, error| {
+            .when(!feature_enabled, |section| {
+                section.child(
+                    div()
+                        .debug_selector(|| String::from("settings-sync-feature-disabled"))
+                        .child(muted_label(
+                            "Settings Sync is currently disabled for this account.",
+                        )),
+                )
+            })
+            .when(live_updates_unavailable, |section| {
+                section.child(
+                    div()
+                        .debug_selector(|| String::from("settings-sync-live-updates-unavailable"))
+                        .child(muted_label(
+                            "Live updates unavailable; checking periodically.",
+                        )),
+                )
+            })
+            .when(feature_enabled, |section| {
+                section
+                    .child(render_property("Last synced", last_synced))
+                    .child(render_property("Cloud version", version))
+            })
+            .when(feature_enabled || group_id.is_some(), |section| {
+                section.child(render_property("Sync group", sync_group))
+            })
+            .when_some(last_error.filter(|_| feature_enabled), |section, error| {
                 section.child(render_property("Last error", error))
             })
-            .child(render_exclusions(&exclusions))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new(
-                            "settings-sync-toggle",
-                            if enabled {
-                                "Turn Off Settings Sync"
-                            } else {
-                                "Turn On Settings Sync"
-                            },
-                        )
-                        .style(ButtonStyle::Outlined)
-                        .disabled(self.operation_in_flight)
-                        .on_click(cx.listener(
-                            move |modal, _, window, cx| modal.set_enabled(!enabled, window, cx),
-                        )),
-                    )
-                    .when(can_retry, |buttons| {
-                        buttons.child(
-                            Button::new("settings-sync-retry", "Retry")
-                                .style(ButtonStyle::Filled)
-                                .on_click(cx.listener(|modal, _, _, cx| modal.retry(cx))),
-                        )
-                    })
-                    .when(has_pending_decision, |buttons| {
-                        buttons.child(
-                            Button::new("settings-sync-review-decision", "Review Pending Choice")
-                                .style(ButtonStyle::Filled)
-                                .on_click(cx.listener(|modal, _, window, cx| {
-                                    modal.review_pending_decision(window, cx)
-                                })),
-                        )
-                    }),
-            )
+            .when(show_buttons, |section| {
+                section.child(
+                    h_flex()
+                        .debug_selector(|| String::from("settings-sync-status-buttons"))
+                        .flex_wrap()
+                        .gap_2()
+                        .when(show_toggle, |buttons| {
+                            buttons.child(sync_button(
+                                "settings-sync-toggle",
+                                if enabled {
+                                    "Turn Off Settings Sync"
+                                } else {
+                                    "Turn On Settings Sync"
+                                },
+                                ButtonStyle::Outlined,
+                                self.operation_in_flight,
+                                cx,
+                                move |modal, window, cx| modal.set_enabled(!enabled, window, cx),
+                            ))
+                        })
+                        .when(show_retry, |buttons| {
+                            buttons.child(sync_button(
+                                "settings-sync-retry",
+                                "Retry",
+                                ButtonStyle::Filled,
+                                retry_disabled,
+                                cx,
+                                |modal, window, cx| modal.retry(window, cx),
+                            ))
+                        })
+                        .when(show_reset, |buttons| {
+                            buttons.child(sync_button(
+                                "settings-sync-reset-reconcile",
+                                "Reset & Reconcile",
+                                ButtonStyle::Outlined,
+                                self.operation_in_flight,
+                                cx,
+                                |modal, window, cx| modal.reset_and_reconcile(window, cx),
+                            ))
+                        })
+                        .when(show_pending_decision, |buttons| {
+                            buttons.child(sync_button(
+                                "settings-sync-review-decision",
+                                "Review Pending Choice",
+                                ButtonStyle::Filled,
+                                self.operation_in_flight,
+                                cx,
+                                |modal, window, cx| {
+                                    open_decision_modal(
+                                        modal.engine.clone(),
+                                        Some(window.window_handle()),
+                                        cx,
+                                    )
+                                },
+                            ))
+                        }),
+                )
+            })
     }
 
     fn render_conflicts(&self, cx: &mut Context<Self>) -> Option<Section> {
         let batch = self.engine.read(cx).recent_conflicts()?.clone();
+        if batch.conflicts.is_empty() {
+            return None;
+        }
         let disabled = self.operation_in_flight;
-        let mut section = Section::new().header(SectionHeader::new("Recent Conflicts"));
-        for (ix, conflict) in batch.conflicts.iter().enumerate() {
-            let path = &conflict.path;
-            let kept = conflict
-                .remote
-                .as_ref()
-                .map(|value| {
-                    let value = format_sync_value(value);
-                    format!("kept {value}")
-                })
-                .unwrap_or_else(|| String::from("removed"));
-            let yours = conflict
-                .local
-                .as_ref()
-                .map(|value| {
-                    let value = format_sync_value(value);
-                    format!("yours was {value}")
-                })
-                .unwrap_or_else(|| String::from("you had it unset"));
-            let changed_by = conflict
+        let all_paths = batch
+            .conflicts
+            .iter()
+            .map(|conflict| conflict.path.clone())
+            .collect::<Vec<_>>();
+        let mut list = v_flex()
+            .id("settings-sync-conflicts-list")
+            .debug_selector(|| String::from("settings-sync-conflicts-list"))
+            .max_h(rems(16.))
+            .overflow_y_scroll()
+            .track_scroll(&self.conflicts_scroll_handle)
+            .gap_2();
+        for (index, conflict) in batch.conflicts.iter().enumerate() {
+            let path = conflict.path.clone();
+            let path_string = conflict.path.to_string();
+            let attribution = conflict
                 .changed_by
                 .as_ref()
-                .map(|host| format!(", changed on {host}"))
-                .unwrap_or_default();
-            let single = ConflictBatch {
-                conflicts: Vec::from([conflict.clone()]),
-                ..batch.clone()
-            };
-            section = section.child(
-                h_flex()
-                    .justify_between()
-                    .gap_2()
+                .map(|host| format!("Changed on {host}"));
+            let kept = format_optional_value(conflict.remote.as_ref(), "removed");
+            let local = format_optional_value(conflict.local.as_ref(), "unset");
+            list = list.child(
+                v_flex()
+                    .min_w_0()
+                    .w_full()
+                    .gap_1()
+                    .p_2()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(cx.theme().colors().border_variant)
+                    .debug_selector(move || format!("settings-sync-conflict-{index}"))
                     .child(
-                        v_flex()
-                            .min_w_0()
+                        h_flex()
+                            .justify_between()
+                            .gap_2()
                             .child(
-                                Label::new(path.to_string())
-                                    .size(LabelSize::Small)
-                                    .buffer_font(cx),
+                                v_flex()
+                                    .min_w_0()
+                                    .child(
+                                        Label::new(path_string)
+                                            .size(LabelSize::Small)
+                                            .buffer_font(cx),
+                                    )
+                                    .when_some(attribution, |column, text| {
+                                        column.child(muted_label(text))
+                                    }),
                             )
-                            .child(
-                                Label::new(format!("{kept}; {yours}{changed_by}"))
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Muted),
-                            ),
+                            .child(small_button(
+                                ("settings-sync-use-mine", index),
+                                "Use Mine",
+                                disabled,
+                                cx,
+                                move |modal, window, cx| {
+                                    let path = path.clone();
+                                    modal.run_operation(None, window, cx, move |engine, cx| {
+                                        engine.revert_conflicts(&[path], cx)
+                                    });
+                                },
+                            )),
                     )
-                    .child(
-                        Button::new(("settings-sync-use-mine", ix), "Use Mine")
-                            .style(ButtonStyle::Outlined)
-                            .label_size(LabelSize::Small)
-                            .disabled(disabled)
-                            .on_click(cx.listener(move |modal, _, window, cx| {
-                                modal.revert_conflicts(single.clone(), window, cx)
-                            })),
-                    ),
+                    .child(muted_label("Cloud value (kept):"))
+                    .child(Label::new(kept).size(LabelSize::Small).buffer_font(cx))
+                    .child(muted_label("This device's value:"))
+                    .child(Label::new(local).size(LabelSize::Small).buffer_font(cx)),
             );
+        }
+        let mut section = Section::new()
+            .header(SectionHeader::new("Recent Conflicts"))
+            .child(list);
+        if all_paths.len() > 1 {
+            section = section.child(h_flex().child(small_button(
+                "settings-sync-use-mine-all",
+                "Use Mine for All",
+                disabled,
+                cx,
+                move |modal, window, cx| {
+                    let all_paths = all_paths.clone();
+                    modal.run_operation(None, window, cx, move |engine, cx| {
+                        engine.revert_conflicts(&all_paths, cx)
+                    });
+                },
+            )));
         }
         Some(section)
     }
 
     fn render_devices(&self, this_system_id: Option<&str>, cx: &mut Context<Self>) -> Section {
         let section = Section::new().header(SectionHeader::new("Devices"));
-        let Some(hosts) = self.hosts.clone() else {
-            return section.child(
-                Label::new(if self.loading {
-                    "Loading…"
-                } else {
-                    "Not available"
-                })
-                .size(LabelSize::Small)
-                .color(Color::Muted),
-            );
+        let Some(hosts) = self.hosts_for_current_account(cx).map(|hosts| &hosts.hosts) else {
+            return section.child(muted_label(unavailable_text(self.hosts_loading)));
         };
         if hosts.is_empty() {
-            return section.child(
-                Label::new("No devices sync settings yet.")
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
-            );
+            return section.child(muted_label("No devices sync settings yet."));
         }
         let this_group = hosts
             .iter()
             .find(|host| Some(host.system_id.as_str()) == this_system_id)
-            .map(|host| host.group_id.clone());
-        let mut groups = BTreeMap::<String, Vec<SyncedSettingsHost>>::new();
-        for host in hosts {
-            groups.entry(host.group_id.clone()).or_default().push(host);
-        }
-        let move_targets = groups
-            .iter()
-            .filter(|(group_id, _)| this_group.as_deref() != Some(group_id.as_str()))
-            .map(|(group_id, group_hosts)| {
-                let labels = group_hosts
-                    .iter()
-                    .map(|host| host.label.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" + ");
-                (
-                    SyncedSettingsGroupTarget::Existing {
-                        group_id: group_id.clone(),
-                    },
-                    format!("the group of {labels}"),
+            .map(|host| host.group_id.as_str());
+        let move_choices = this_group
+            .map(|group_id| {
+                build_group_choices(
+                    hosts,
+                    Some(group_id),
+                    "Move to",
+                    "Move to a New Sync Group",
+                    "Move this device to a new sync group?",
                 )
             })
-            .chain([(
-                SyncedSettingsGroupTarget::New,
-                String::from("a new sync group"),
-            )])
+            .unwrap_or_default();
+        let mut other_groups = 0;
+        let groups = hosts_by_group(hosts)
+            .into_iter()
+            .map(|(group_id, group_hosts)| {
+                let number = (this_group != Some(group_id)).then(|| {
+                    other_groups += 1;
+                    other_groups
+                });
+                (number, group_hosts)
+            })
             .collect::<Vec<_>>();
         let mut section = section;
-        let mut ix = 0;
-        let mut other_groups = 0;
-        for (group_id, group_hosts) in groups {
-            let heading = if this_group.as_deref() == Some(group_id.as_str()) {
-                String::from("This device's sync group")
-            } else {
-                other_groups += 1;
-                format!("Other sync group {other_groups}")
+        let mut host_index = 0;
+        for (number, group_hosts) in groups {
+            let heading = match number {
+                Some(number) => format!("Other sync group {number}"),
+                None => String::from("This device's sync group"),
             };
-            section = section.child(
-                Label::new(heading)
-                    .size(LabelSize::Small)
-                    .color(Color::Muted)
-                    .mt_1(),
-            );
+            section = section.child(muted_label(heading).mt_1());
             for host in group_hosts {
                 section = section.child(self.render_host(
-                    ix,
+                    host_index,
                     host,
                     this_system_id,
-                    this_group.as_deref(),
-                    &move_targets,
+                    &move_choices,
                     cx,
                 ));
-                ix += 1;
+                host_index += 1;
             }
         }
         section
@@ -1331,11 +2049,10 @@ impl SettingsSyncStatusModal {
 
     fn render_host(
         &self,
-        ix: usize,
-        host: SyncedSettingsHost,
+        index: usize,
+        host: &SyncedSettingsHost,
         this_system_id: Option<&str>,
-        this_group: Option<&str>,
-        move_targets: &[(SyncedSettingsGroupTarget, String)],
+        move_choices: &[GroupChoice],
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_this_device = this_system_id == Some(host.system_id.as_str());
@@ -1345,22 +2062,13 @@ impl SettingsSyncStatusModal {
         } else {
             label.clone()
         };
-        let last_synced = host
-            .last_synced_at
-            .as_ref()
-            .map(|time| {
-                let time = format_cloud_timestamp(time);
-                format!("Last synced {time}")
-            })
-            .unwrap_or_else(|| String::from("Never synced"));
+        let last_synced = capitalize(&format_last_synced(host.last_synced_at.as_ref()));
         let details = match host.last_synced_version {
             Some(version) => format!("{last_synced}, version {version}"),
             None => last_synced,
         };
-        let move_target = this_group
-            .filter(|group_id| !is_this_device && *group_id != host.group_id)
-            .map(String::from);
-        let disabled = self.operation_in_flight || self.loading;
+        let disabled = self.operation_in_flight || self.hosts_loading;
+        let move_disabled = disabled || self.engine.read(cx).membership_change_in_flight();
 
         let row = h_flex()
             .justify_between()
@@ -1375,136 +2083,79 @@ impl SettingsSyncStatusModal {
                             .color(Color::Muted),
                     ),
             )
-            .child(
-                h_flex()
-                    .gap_1()
-                    .flex_none()
-                    .when_some(move_target, |buttons, group_id| {
-                        let host = host.clone();
-                        buttons.child(
-                            Button::new(("settings-sync-move-host", ix), "Move to This Group")
-                                .style(ButtonStyle::Outlined)
-                                .label_size(LabelSize::Small)
-                                .disabled(disabled)
-                                .on_click(cx.listener(move |modal, _, window, cx| {
-                                    modal.move_host(host.clone(), group_id.clone(), window, cx)
-                                })),
-                        )
-                    })
-                    .when(!is_this_device, |buttons| {
-                        let host = host.clone();
-                        buttons.child(
-                            Button::new(("settings-sync-remove-host", ix), "Remove")
-                                .style(ButtonStyle::Outlined)
-                                .label_size(LabelSize::Small)
-                                .disabled(disabled)
-                                .on_click(cx.listener(move |modal, _, window, cx| {
-                                    modal.remove_host(host.clone(), window, cx)
-                                })),
-                        )
-                    }),
-            );
-
+            .when(!is_this_device, |row| {
+                let host = host.clone();
+                row.child(small_button(
+                    ("settings-sync-remove-host", index),
+                    "Remove",
+                    disabled,
+                    cx,
+                    move |modal, window, cx| modal.remove_host(host.clone(), window, cx),
+                ))
+            });
         v_flex()
             .gap_1()
             .py_1()
             .child(row)
             .when(is_this_device, |container| {
-                container.child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .px_2()
-                                .py_1()
-                                .rounded_sm()
-                                .border_1()
-                                .border_color(cx.theme().colors().border)
-                                .child(self.label_editor.clone()),
-                        )
-                        .child(
-                            Button::new("settings-sync-rename-device", "Rename")
-                                .style(ButtonStyle::Outlined)
-                                .label_size(LabelSize::Small)
-                                .disabled(disabled)
-                                .on_click(cx.listener(|modal, _, window, cx| {
-                                    modal.rename_this_device(window, cx)
-                                })),
-                        ),
-                )
-            })
-            .when(is_this_device, |container| {
-                container.child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .children(move_targets.iter().enumerate().map(
-                            |(target_ix, (target, target_label))| {
-                                let target = target.clone();
-                                let target_label = target_label.clone();
-                                Button::new(
-                                    ("settings-sync-move-this-device", target_ix),
-                                    format!("Move to {target_label}"),
-                                )
-                                .style(ButtonStyle::Outlined)
-                                .label_size(LabelSize::Small)
-                                .disabled(disabled)
-                                .on_click(cx.listener(
-                                    move |modal, _, window, cx| {
-                                        modal.move_this_device(
-                                            target.clone(),
-                                            target_label.clone(),
-                                            window,
-                                            cx,
-                                        )
-                                    },
-                                ))
-                            },
-                        )),
-                )
+                let label_focus_handle = self.label_editor.focus_handle(cx);
+                container
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(cx.theme().colors().border)
+                                    .track_focus(&label_focus_handle)
+                                    .focus(|style| {
+                                        style.border_color(cx.theme().colors().border_focused)
+                                    })
+                                    .child(self.label_editor.clone()),
+                            )
+                            .child(small_button(
+                                "settings-sync-rename-device",
+                                "Rename",
+                                disabled,
+                                cx,
+                                |modal, window, cx| modal.rename_this_device(window, cx),
+                            )),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(muted_label("Move this device"))
+                            .child(render_group_choices(
+                                "settings-sync-move-this-device",
+                                move_choices,
+                                move_disabled,
+                                cx,
+                                |modal, choice, window, cx| {
+                                    modal.move_this_device(choice, window, cx)
+                                },
+                            )),
+                    )
             })
             .into_any_element()
     }
 
-    fn render_history(&self, this_system_id: Option<&str>, cx: &mut Context<Self>) -> Section {
+    fn render_history(&self, cx: &mut Context<Self>) -> Section {
         let section = Section::new().header(SectionHeader::new("Recent History"));
-        let Some(history) = self
-            .history
-            .as_ref()
-            .map(|history| history.revisions.clone())
-        else {
-            return section.child(
-                Label::new(if self.loading {
-                    "Loading…"
-                } else {
-                    "Not available"
-                })
-                .size(LabelSize::Small)
-                .color(Color::Muted),
-            );
+        let Some(history_state) = self.history_for_current_account(cx) else {
+            return section.child(muted_label(unavailable_text(self.history_loading)));
         };
+        let history = &history_state.revisions;
         if history.is_empty() {
-            return section.child(
-                Label::new("No synced versions yet.")
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
-            );
+            return section.child(muted_label("No synced versions yet."));
         }
-        let labels = self
-            .hosts
-            .iter()
-            .flatten()
-            .map(|host| (host.system_id.as_str(), host.label.as_str()))
-            .collect::<BTreeMap<_, _>>();
-        let disabled = self.operation_in_flight || self.loading;
+        let disabled = !self.can_restore_history(cx);
         let mut section = section;
-        for (ix, revision) in history.into_iter().enumerate() {
-            let device = match revision.system_id.as_deref() {
-                Some(system_id) if Some(system_id) == this_system_id => "this device",
-                Some(system_id) => labels.get(system_id).copied().unwrap_or("unknown device"),
-                None => "unknown device",
-            };
+        for (index, revision) in history.iter().enumerate() {
             let version = revision.version;
             let time = format_cloud_timestamp(&revision.created_at);
             section = section.child(
@@ -1512,60 +2163,71 @@ impl SettingsSyncStatusModal {
                     .justify_between()
                     .gap_2()
                     .child(
-                        Label::new(format!("Version {version}, {time}, from {device}"))
+                        Label::new(format!("Version {version}, {time}"))
                             .size(LabelSize::Small)
                             .truncate(),
                     )
-                    .child(
-                        Button::new(("settings-sync-restore", ix), "Restore")
-                            .style(ButtonStyle::Outlined)
-                            .label_size(LabelSize::Small)
-                            .disabled(disabled)
-                            .on_click(cx.listener(move |modal, _, window, cx| {
-                                modal.restore_revision(revision.clone(), window, cx)
-                            })),
-                    ),
+                    .child(small_button(
+                        ("settings-sync-restore", index),
+                        "Restore",
+                        disabled,
+                        cx,
+                        move |modal, window, cx| modal.restore_revision(version, window, cx),
+                    )),
             );
         }
         section
     }
 
-    fn render_erase(&self, has_group: bool, cx: &mut Context<Self>) -> Section {
-        let disabled = self.operation_in_flight;
-        Section::new()
-            .header(SectionHeader::new("Cloud Data"))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .when(has_group, |buttons| {
-                        buttons.child(
-                            Button::new(
-                                "settings-sync-erase-group",
-                                "Erase This Group's Cloud Copy",
-                            )
-                            .style(ButtonStyle::Outlined)
-                            .color(Color::Error)
-                            .disabled(disabled)
-                            .on_click(cx.listener(
-                                |modal, _, window, cx| {
-                                    modal.erase(SyncedSettingsErasureScope::Group, window, cx)
+    fn render_erase(&self, signed_in: bool, has_group: bool, cx: &mut Context<Self>) -> Section {
+        let group_erase_disabled =
+            self.operation_in_flight || self.hosts_loading || self.hosts_load_error.is_some();
+        let account_erase_disabled = self.operation_in_flight;
+        let section = Section::new().header(SectionHeader::new("Cloud Data"));
+        if !signed_in {
+            return section.child(muted_label("Sign in to Zed to erase cloud copies."));
+        }
+        section.child(
+            h_flex()
+                .flex_wrap()
+                .gap_2()
+                .when(has_group, |buttons| {
+                    buttons.child(
+                        div()
+                            .debug_selector(|| String::from("settings-sync-erase-group"))
+                            .child(
+                                sync_button(
+                                    "settings-sync-erase-group",
+                                    "Erase This Group's Cloud Copy",
+                                    ButtonStyle::Outlined,
+                                    group_erase_disabled,
+                                    cx,
+                                    |modal, window, cx| {
+                                        modal.erase(SyncedSettingsErasureScope::Group, window, cx)
+                                    },
+                                )
+                                .color(Color::Error),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .debug_selector(|| String::from("settings-sync-erase-account"))
+                        .child(
+                            sync_button(
+                                "settings-sync-erase-account",
+                                "Erase All My Cloud Copies",
+                                ButtonStyle::Outlined,
+                                account_erase_disabled,
+                                cx,
+                                |modal, window, cx| {
+                                    modal.erase(SyncedSettingsErasureScope::Account, window, cx)
                                 },
-                            )),
-                        )
-                    })
-                    .child(
-                        Button::new(
-                            "settings-sync-erase-account",
-                            "Erase All My Synced Settings",
-                        )
-                        .style(ButtonStyle::Outlined)
-                        .color(Color::Error)
-                        .disabled(disabled)
-                        .on_click(cx.listener(|modal, _, window, cx| {
-                            modal.erase(SyncedSettingsErasureScope::Account, window, cx)
-                        })),
-                    ),
-            )
+                            )
+                            .color(Color::Error),
+                        ),
+                ),
+        )
     }
 }
 
@@ -1581,56 +2243,586 @@ impl ModalView for SettingsSyncStatusModal {}
 
 impl Render for SettingsSyncStatusModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let max_height = window.viewport_size().height - px(200.);
+        let feature_enabled = cx.has_flag::<SettingsSyncFeatureFlag>();
+        let signed_in = self.engine.read(cx).account_id().is_some();
         let this_system_id = self.engine.read(cx).this_system_id();
-        let has_group = self
-            .engine
-            .read(cx)
-            .state()
-            .is_some_and(|state| state.group_id.is_some());
+        let has_group = self.current_group_id(cx).is_some();
         let errors = self
             .operation_error
             .iter()
-            .chain(self.load_error.iter())
-            .cloned()
-            .collect::<Vec<_>>();
-        let busy = self.loading || self.operation_in_flight;
+            .chain(self.hosts_load_error.iter())
+            .chain(self.history_load_error.iter())
+            .cloned();
+        let busy = self.hosts_loading || self.history_loading || self.operation_in_flight;
 
-        v_flex()
-            .id("settings-sync-status-modal")
+        modal_shell("settings-sync-status-modal", rems(40.), window, cx)
             .key_context("SettingsSyncStatusModal")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::confirm))
-            .elevation_3(cx)
-            .w(rems(40.))
-            .max_h(max_height)
-            .overflow_hidden()
             .child(
-                Modal::new("settings-sync-status", Some(self.scroll_handle.clone()))
-                    .header(
-                        ModalHeader::new()
-                            .headline("Settings Sync")
-                            .show_dismiss_button(true),
-                    )
-                    .section(self.render_status(cx))
-                    .when_some(self.render_conflicts(cx), |modal, section| {
-                        modal.section(section)
-                    })
-                    .section(self.render_devices(this_system_id.as_deref(), cx))
-                    .section(self.render_history(this_system_id.as_deref(), cx))
-                    .section(self.render_erase(has_group, cx))
-                    .footer(
-                        ModalFooter::new()
-                            .start_slot(v_flex().children(errors.into_iter().map(|error| {
-                                Label::new(error).size(LabelSize::Small).color(Color::Error)
-                            })))
-                            .end_slot::<Label>(busy.then(|| {
-                                Label::new("Working…")
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted)
-                            })),
-                    ),
+                ModalHeader::new()
+                    .headline("Settings Sync")
+                    .show_dismiss_button(true),
             )
+            .child(
+                modal_body("settings-sync-status-body", &self.scroll_handle, cx)
+                    .child(self.render_status(feature_enabled, cx))
+                    .when(feature_enabled, |body| {
+                        body.children(self.render_conflicts(cx))
+                            .child(self.render_devices(this_system_id.as_deref(), cx))
+                            .child(self.render_history(cx))
+                    })
+                    .child(self.render_erase(signed_in, has_group, cx))
+                    .child(Section::new().child(render_exclusions(&self.exclusions))),
+            )
+            .children(render_errors(errors, cx))
+            .child(ModalFooter::new().end_slot::<Label>(busy.then(|| muted_label("Working…"))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use cloud_api_client::SyncedSettings;
+    use futures::channel::oneshot;
+    use gpui::{Modifiers, TestAppContext, VisualTestContext, size};
+    use serde_json::{Map, Value, json};
+    use settings_sync::{FakeSettingsSyncBackend, FakeSettingsSyncServer};
+
+    use super::*;
+    use crate::zed::settings_sync_notifications::tests::{
+        add_workspace, has_notification, init_test, read_settings, settle, turn_sync_on,
+        write_settings,
+    };
+
+    #[gpui::test]
+    async fn test_consent_acceptance_and_failed_turn_off_second_cancel_dismisses(
+        cx: &mut TestAppContext,
+    ) {
+        let server = FakeSettingsSyncServer::new();
+        let (fs, engine) = init_test(server, cx).await;
+        let account_id = engine.read_with(cx, |engine, _| engine.account_id().unwrap());
+        let (workspace, cx) = add_workspace(&fs, cx).await;
+        cx.simulate_resize(size(px(1100.), px(640.)));
+
+        turn_sync_on(cx).await;
+        assert_eq!(
+            shown_decision(&workspace, cx),
+            Some(PendingDecision::Consent { account_id })
+        );
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds(CONSENT_SYSTEM_ID_DISCLOSURE).is_some());
+        assert!(cx.debug_bounds("settings-sync-exclusions").is_some());
+
+        fs.set_write_error(paths::settings_file(), Some("permission denied"));
+        let cancel_bounds = cx.debug_bounds("settings-sync-consent-cancel").unwrap();
+        cx.simulate_click(cancel_bounds.center(), Modifiers::none());
+        settle(cx);
+        assert_eq!(
+            (
+                shown_decision(&workspace, cx),
+                decision_modal(&workspace, cx).read_with(cx, |modal, _| (
+                    modal.error.is_some(),
+                    modal.turn_off_failed
+                )),
+            ),
+            (Some(PendingDecision::Consent { account_id }), (true, true))
+        );
+
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let cancel_bounds = cx.debug_bounds("settings-sync-consent-cancel").unwrap();
+        cx.simulate_click(cancel_bounds.center(), Modifiers::none());
+        settle(cx);
+        assert_eq!(
+            (
+                shown_decision(&workspace, cx),
+                has_notification::<SettingsSyncDecisionNotification>(&workspace, cx),
+            ),
+            (None, true)
+        );
+
+        fs.set_write_error(paths::settings_file(), None);
+        cx.update(|window, cx| {
+            open_decision_modal(engine.clone(), Some(window.window_handle()), cx);
+        });
+        settle(cx);
+        decision_modal(&workspace, cx).update(cx, |modal, cx| modal.accept_consent(cx));
+        settle(cx);
+        assert_eq!(
+            (
+                shown_decision(&workspace, cx),
+                engine.read_with(cx, |engine, cx| engine.activity(cx)),
+            ),
+            (None, SyncActivity::On)
+        );
+    }
+
+    #[gpui::test]
+    async fn test_join_group_picker_and_first_sync_complete_untruncated_preview(
+        cx: &mut TestAppContext,
+    ) {
+        let backend = Arc::new(FakeSettingsSyncBackend::default());
+        let existing_device = FakeSettingsSyncServer::in_group(backend.clone(), "existing-group");
+        let long_remote_value = "r".repeat(140);
+        let long_local_value = "l".repeat(140);
+        let mut remote_languages = Map::new();
+        for index in 0..210 {
+            remote_languages.insert(
+                format!("lang_{index:03}"),
+                json!({ "tab_size": (index % 8) + 1 }),
+            );
+        }
+        existing_device.set_doc(SyncedSettings {
+            version: 1,
+            schema_epoch: 1,
+            doc: json!({
+                "theme": long_remote_value,
+                "languages": Value::Object(remote_languages),
+            }),
+            updated_by_system_id: String::from("existing-device"),
+            provenance: BTreeMap::new(),
+            last_redaction_version: 0,
+            tombstone_floor_version: 0,
+        });
+
+        let server = FakeSettingsSyncServer::unregistered(backend);
+        let (fs, _engine) = init_test(server.clone(), cx).await;
+        write_settings(&fs, json!({ "theme": long_local_value })).await;
+        let (workspace, cx) = add_workspace(&fs, cx).await;
+        cx.simulate_resize(size(px(1100.), px(720.)));
+
+        turn_sync_on(cx).await;
+        decision_modal(&workspace, cx).update(cx, |modal, cx| modal.accept_consent(cx));
+        settle(cx);
+        assert!(matches!(
+            shown_decision(&workspace, cx),
+            Some(PendingDecision::JoinGroup { .. })
+        ));
+
+        decision_modal(&workspace, cx).update(cx, |modal, cx| {
+            modal.join_group(
+                SyncedSettingsGroupTarget::Existing {
+                    group_id: String::from("existing-group"),
+                },
+                cx,
+            );
+        });
+        settle(cx);
+        assert!(matches!(
+            shown_decision(&workspace, cx),
+            Some(PendingDecision::FirstSync(_))
+        ));
+
+        let (local_change_count, has_full_remote_line) =
+            decision_modal(&workspace, cx).read_with(cx, |modal, _| {
+                let option = modal
+                    .first_sync_options
+                    .iter()
+                    .find(|option| option.choice == FirstSyncChoice::ReplaceLocal)
+                    .unwrap();
+                let expected_theme_change =
+                    format!("change /theme: \"{long_local_value}\" → \"{long_remote_value}\"");
+                let has_exact_line = option
+                    .local_changes
+                    .iter()
+                    .any(|line| line.as_ref() == expected_theme_change);
+                (option.local_changes.len(), has_exact_line)
+            });
+        assert_eq!(local_change_count, 211);
+        assert!(has_full_remote_line);
+
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            cx.debug_bounds("settings-sync-first-sync-preview")
+                .is_some()
+        );
+
+        decision_modal(&workspace, cx).update(cx, |modal, cx| {
+            modal.select_first_sync_choice(FirstSyncChoice::ReplaceLocal, cx);
+            modal.choose_first_sync(FirstSyncChoice::ReplaceLocal, cx);
+        });
+        settle(cx);
+
+        assert_eq!(
+            (
+                shown_decision(&workspace, cx),
+                server.group_id(),
+                read_settings(&fs).await["theme"].as_str().map(String::from),
+            ),
+            (
+                None,
+                Some(String::from("existing-group")),
+                Some(long_remote_value)
+            )
+        );
+    }
+
+    #[gpui::test]
+    async fn test_status_modal_reconnect_invalidates_cached_and_in_flight_metadata(
+        cx: &mut TestAppContext,
+    ) {
+        let backend = Arc::new(FakeSettingsSyncBackend::default());
+        let server = FakeSettingsSyncServer::in_group(backend.clone(), "group-a");
+        let (fs, engine) = init_test(server.clone(), cx).await;
+        let (workspace, cx) = add_workspace(&fs, cx).await;
+        cx.simulate_resize(size(px(1100.), px(720.)));
+        enable_and_consent(&workspace, cx).await;
+
+        let modal = open_status_modal(&workspace, cx);
+        assert_eq!(open_status_modal(&workspace, cx), modal);
+        let initial_history_calls = backend.list_history_calls();
+        assert_eq!(
+            modal.read_with(cx, |modal, _| (
+                modal.hosts.as_ref().map(|hosts| hosts.hosts.len()),
+                modal.hosts_loaded_for.is_some(),
+                modal.history_loaded_for.is_some(),
+            )),
+            (Some(1), true, true)
+        );
+
+        server.set_websocket_connected(false);
+        settle(cx);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            cx.debug_bounds("settings-sync-live-updates-unavailable")
+                .is_some()
+        );
+
+        let _second_device = FakeSettingsSyncServer::in_group(backend.clone(), "group-b");
+        server.set_websocket_connected(true);
+        settle(cx);
+        let history_calls_after_first_reconnect = backend.list_history_calls();
+        assert_eq!(
+            modal.read_with(cx, |modal, _| (
+                modal.hosts.as_ref().map(|hosts| hosts.hosts.len()),
+                modal.hosts_loading,
+                modal.history_loading,
+            )),
+            (Some(2), false, false)
+        );
+        assert!(history_calls_after_first_reconnect > initial_history_calls);
+
+        server.set_websocket_connected(false);
+        settle(cx);
+        let hosts_cancelled = Arc::new(AtomicBool::new(false));
+        let history_cancelled = Arc::new(AtomicBool::new(false));
+        let (_hosts_tx, hosts_rx) = oneshot::channel::<()>();
+        let (_history_tx, history_rx) = oneshot::channel::<()>();
+        modal.update(cx, |modal, cx| {
+            modal.hosts_loading = true;
+            modal.history_loading = true;
+            modal.hosts_loaded_for = None;
+            modal.history_loaded_for = None;
+            let hosts_flag = hosts_cancelled.clone();
+            modal.hosts_task = cx.background_spawn(async move {
+                let _guard = DropFlag(hosts_flag);
+                hosts_rx.await.ok();
+            });
+            let history_flag = history_cancelled.clone();
+            modal.history_task = cx.background_spawn(async move {
+                let _guard = DropFlag(history_flag);
+                history_rx.await.ok();
+            });
+        });
+        cx.run_until_parked();
+
+        let _third_device = FakeSettingsSyncServer::in_group(backend.clone(), "group-c");
+        server.set_websocket_connected(true);
+        settle(cx);
+        assert_eq!(
+            (
+                hosts_cancelled.load(Ordering::SeqCst),
+                history_cancelled.load(Ordering::SeqCst),
+                modal.read_with(cx, |modal, _| (
+                    modal.hosts.as_ref().map(|hosts| hosts.hosts.len()),
+                    modal.hosts_loading,
+                    modal.history_loading,
+                )),
+                engine.read_with(cx, |engine, cx| engine.activity(cx)),
+            ),
+            (true, true, (Some(3), false, false), SyncActivity::On)
+        );
+        assert!(backend.list_history_calls() > history_calls_after_first_reconnect);
+    }
+
+    #[gpui::test]
+    async fn test_status_modal_rename_move_this_device_and_evict_host(cx: &mut TestAppContext) {
+        let backend = Arc::new(FakeSettingsSyncBackend::default());
+        let server = FakeSettingsSyncServer::in_group(backend.clone(), "group-a");
+        let peer_in_group_a = FakeSettingsSyncServer::in_group(backend.clone(), "group-a");
+        let _device_in_group_b = FakeSettingsSyncServer::in_group(backend.clone(), "group-b");
+        let (fs, _engine) = init_test(server.clone(), cx).await;
+        let (workspace, cx) = add_workspace(&fs, cx).await;
+        cx.simulate_resize(size(px(1100.), px(720.)));
+        enable_and_consent(&workspace, cx).await;
+
+        let modal = open_status_modal(&workspace, cx);
+        let history_calls_before_rename = backend.list_history_calls();
+
+        modal.update_in(cx, |modal, window, cx| {
+            modal.label_editor.update(cx, |editor, cx| {
+                editor.set_text("  Work Laptop  ", window, cx);
+            });
+            modal.rename_this_device(window, cx);
+        });
+        settle(cx);
+
+        assert_eq!(
+            (
+                modal.read_with(cx, |modal, cx| (
+                    modal.this_host(cx).map(|host| host.label.clone()),
+                    modal.label_editor.read(cx).text(cx),
+                )),
+                backend.list_history_calls(),
+            ),
+            (
+                (
+                    Some(String::from("Work Laptop")),
+                    String::from("Work Laptop")
+                ),
+                history_calls_before_rename,
+            )
+        );
+
+        let peer_host = modal.read_with(cx, |modal, cx| {
+            let this_system_id = modal.engine.read(cx).this_system_id().unwrap();
+            modal
+                .hosts_for_current_account(cx)
+                .unwrap()
+                .hosts
+                .iter()
+                .find(|host| host.group_id == "group-a" && host.system_id != this_system_id)
+                .cloned()
+                .unwrap()
+        });
+        let removed_system_id = peer_host.system_id.clone();
+        modal.update_in(cx, |modal, window, cx| {
+            modal.remove_host(peer_host, window, cx);
+        });
+        answer_prompt("Remove", cx);
+        assert_eq!(
+            (
+                peer_in_group_a.group_id(),
+                modal.read_with(cx, |modal, cx| {
+                    modal
+                        .hosts_for_current_account(cx)
+                        .unwrap()
+                        .hosts
+                        .iter()
+                        .any(|host| host.system_id == removed_system_id)
+                }),
+            ),
+            (None, false)
+        );
+
+        let move_to_group_b = modal.read_with(cx, |modal, cx| {
+            let hosts = &modal.hosts_for_current_account(cx).unwrap().hosts;
+            build_group_choices(
+                hosts,
+                Some("group-a"),
+                "Move to",
+                "Move to a New Sync Group",
+                "Move this device to a new sync group?",
+            )
+            .into_iter()
+            .find(|choice| {
+                choice.target
+                    == SyncedSettingsGroupTarget::Existing {
+                        group_id: String::from("group-b"),
+                    }
+            })
+            .unwrap()
+        });
+        modal.update_in(cx, |modal, window, cx| {
+            modal.move_this_device(move_to_group_b, window, cx);
+        });
+        answer_prompt("Move", cx);
+        assert_eq!(server.group_id(), Some(String::from("group-b")));
+    }
+
+    #[gpui::test]
+    async fn test_status_modal_conflicts_history_restore_and_cloud_erasure(
+        cx: &mut TestAppContext,
+    ) {
+        let server = FakeSettingsSyncServer::new();
+        let (fs, engine) = init_test(server.clone(), cx).await;
+        let (workspace, cx) = add_workspace(&fs, cx).await;
+        cx.simulate_resize(size(px(1100.), px(720.)));
+        enable_and_consent(&workspace, cx).await;
+        write_settings(
+            &fs,
+            json!({ "settings_sync": { "enabled": true }, "tab_size": 4 }),
+        )
+        .await;
+        settle(cx);
+        let tab_size_4_version = server.doc().unwrap().version;
+        assert_eq!(tab_size_4_version, 2);
+
+        write_settings(
+            &fs,
+            json!({ "settings_sync": { "enabled": true }, "tab_size": 6 }),
+        )
+        .await;
+        settle(cx);
+        assert_eq!(server.doc().unwrap().version, 3);
+
+        let long_remote = "c".repeat(120);
+        let long_local = "m".repeat(120);
+        let synced = server.doc().unwrap();
+        server.set_doc(SyncedSettings {
+            version: synced.version + 1,
+            doc: json!({ "tab_size": 8, "theme": long_remote }),
+            updated_by_system_id: String::from("other-host"),
+            ..synced
+        });
+        write_settings(
+            &fs,
+            json!({
+                "settings_sync": { "enabled": true },
+                "tab_size": 2,
+                "theme": long_local,
+            }),
+        )
+        .await;
+        settle(cx);
+
+        let modal = open_status_modal(&workspace, cx);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            (
+                cx.debug_bounds("settings-sync-conflicts-list").is_some(),
+                cx.debug_bounds("settings-sync-conflict-0").is_some(),
+                cx.debug_bounds("settings-sync-conflict-1").is_some(),
+            ),
+            (true, true, true)
+        );
+        let formatted_theme_conflict = engine.read_with(cx, |engine, _| {
+            let conflict = engine
+                .recent_conflicts()
+                .unwrap()
+                .conflicts
+                .iter()
+                .find(|conflict| conflict.path.to_string() == "/theme")
+                .unwrap();
+            format_conflict(conflict)
+        });
+        assert_eq!(
+            formatted_theme_conflict,
+            format!("kept \"{long_remote}\"; yours was \"{long_local}\"")
+        );
+
+        modal.update_in(cx, |modal, window, cx| {
+            let paths = modal
+                .engine
+                .read(cx)
+                .recent_conflicts()
+                .unwrap()
+                .conflicts
+                .iter()
+                .map(|conflict| conflict.path.clone())
+                .collect::<Vec<_>>();
+            modal.run_operation(None, window, cx, move |engine, cx| {
+                engine.revert_conflicts(&paths, cx)
+            });
+        });
+        settle(cx);
+        assert_eq!(
+            (
+                engine.read_with(cx, |engine, _| engine.recent_conflicts().is_none()),
+                read_settings(&fs).await["tab_size"].clone(),
+                read_settings(&fs).await["theme"].as_str().map(String::from),
+            ),
+            (true, json!(2), Some(long_local))
+        );
+
+        modal.update_in(cx, |modal, window, cx| {
+            modal.restore_revision(tab_size_4_version, window, cx);
+        });
+        answer_prompt("Restore", cx);
+        assert_eq!(read_settings(&fs).await["tab_size"], json!(4));
+
+        modal.update_in(cx, |modal, window, cx| {
+            modal.erase(SyncedSettingsErasureScope::Group, window, cx);
+        });
+        answer_prompt("Erase", cx);
+        assert_eq!(
+            (
+                engine.read_with(cx, |engine, cx| engine.activity(cx)),
+                server.doc().is_none(),
+            ),
+            (SyncActivity::Off, true)
+        );
+
+        modal.update_in(cx, |modal, window, cx| {
+            modal.erase(SyncedSettingsErasureScope::Account, window, cx);
+        });
+        answer_prompt("Erase All", cx);
+        assert_eq!(
+            (
+                engine.read_with(cx, |engine, cx| engine.activity(cx)),
+                server.group_id(),
+            ),
+            (SyncActivity::Off, None)
+        );
+    }
+
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn shown_decision(
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> Option<PendingDecision> {
+        workspace
+            .read_with(cx, |workspace, cx| {
+                workspace
+                    .active_modal::<SettingsSyncDecisionModal>(cx)
+                    .map(|modal| modal.read(cx).decision.clone())
+            })
+            .flatten()
+    }
+
+    fn decision_modal(
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> Entity<SettingsSyncDecisionModal> {
+        workspace
+            .read_with(cx, |workspace, cx| {
+                workspace.active_modal::<SettingsSyncDecisionModal>(cx)
+            })
+            .unwrap()
+    }
+
+    async fn enable_and_consent(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+        turn_sync_on(cx).await;
+        decision_modal(workspace, cx).update(cx, |modal, cx| modal.accept_consent(cx));
+        settle(cx);
+    }
+
+    fn open_status_modal(
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> Entity<SettingsSyncStatusModal> {
+        workspace.update_in(cx, SettingsSyncStatusModal::open);
+        settle(cx);
+        workspace
+            .read_with(cx, |workspace, cx| {
+                workspace.active_modal::<SettingsSyncStatusModal>(cx)
+            })
+            .unwrap()
+    }
+
+    fn answer_prompt(answer: &str, cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.simulate_prompt_answer(answer);
+        settle(cx);
     }
 }

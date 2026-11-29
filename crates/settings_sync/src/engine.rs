@@ -1,61 +1,103 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result};
 use cloud_api_client::{
-    ClientApiError, JoinSyncedSettingsGroupBody, SYNCED_SETTINGS_KIND_SETTINGS, SyncedSettings,
-    SyncedSettingsErasureScope, SyncedSettingsGroupTarget, SyncedSettingsHost,
-    SyncedSettingsRevision, UpdateSyncedSettingsBody, UpdateSyncedSettingsHostBody,
+    CheckedVersionStatus, ClientApiError, GetSyncedSettingsResponse, JoinSyncedSettingsGroupBody,
+    SYNCED_SETTINGS_KIND_SETTINGS, SyncedSettings, SyncedSettingsErasureScope,
+    SyncedSettingsGroupTarget, SyncedSettingsHost, SyncedSettingsRevision,
+    SyncedSettingsRevisionSummary, UpdateSyncedSettingsBody, UpdateSyncedSettingsHostBody,
+    UpdateSyncedSettingsResponse, UpdateSyncedSettingsResult,
 };
 use feature_flags::{FeatureFlagAppExt as _, FeatureFlagStore, SettingsSyncFeatureFlag};
-use fs::{Fs, RenameOptions};
+use fs::{FileLock, FileLockKind, Fs, RenameOptions};
 use futures::channel::{mpsc, oneshot};
-use futures::lock::Mutex;
+#[cfg(test)]
+use futures::future::LocalBoxFuture;
+use futures::lock::{Mutex, OwnedMutexGuard};
 use futures::{FutureExt as _, StreamExt};
 use gpui::{App, AppContext as _, AsyncApp, Context, EventEmitter, Subscription, Task, WeakEntity};
+use http_client::StatusCode;
 use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use settings::{SettingsStore, watch_config_file};
+use settings::{SettingsStore, settings_write_lock_path, watch_config_file};
 use settings_json::parse_json_with_comments;
+use sha2::{Digest as _, Sha256};
+use uuid::Uuid;
 
 use crate::merge::{
-    BUILT_IN_EXCLUSIONS, Conflict, ExclusionPattern, ExclusionSet, PathMap, SyncOp, ThreeWayMerge,
-    diff_paths, merge_three_way, merged_exclusion_lists, unflatten, union_exclusion_lists,
+    ExclusionSet, MAX_EXCLUSION_BYTES, MAX_EXCLUSIONS, PathMap, SETTINGS_SYNC_ENABLED_KEY,
+    SETTINGS_SYNC_KEY, SyncOp, ThreeWayMerge, diff_paths, has_ambiguous_missing_base_leaf,
+    has_missing_base_leaf, invalid_exclusion_list, merge_three_way, merged_exclusion_list,
+    merged_exclusion_list_from_docs, strip_redacted_from_base, union_exclusion_list, value_under,
 };
-use crate::server::{FetchResult, PushResult, SettingsSyncServer, SyncNotImplementedError};
+use crate::server::{SettingsSyncServer, SyncNotImplementedError};
 use crate::strategy::{SettingsJsonStrategy, SyncStrategy};
-use crate::sync_enabled;
 use crate::sync_path::SyncPath;
+use crate::{set_sync_enabled_if, sync_enabled};
 
 pub(crate) const MAX_PUSH_ATTEMPTS: usize = 3;
+pub(crate) const MAX_PENDING_PUSHES: usize = 16;
 pub(crate) const SYNC_DEBOUNCE: Duration = Duration::from_secs(1);
-pub const HISTORY_LIMIT: u32 = 20;
+pub(crate) const SYNC_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(10);
+pub(crate) const WS_DISCONNECTED_POLL_INTERVAL: Duration = Duration::from_secs(60);
+pub(crate) const WS_CONNECTED_RECONCILE_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const HISTORY_LIMIT: u32 = 20;
+const SYNC_RETRY_MAX_DELAY: Duration = Duration::from_secs(600);
 const PUSH_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 const PUSH_RETRY_MAX_JITTER_MILLIS: u64 = 250;
 
 const SYNC_STATE_FORMAT_VERSION: u64 = 1;
-const MAX_STATE_WRITE_ATTEMPTS: usize = 3;
+const STATE_WRITE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const PRE_APPLY_BACKUP_SLOTS: usize = 3;
-const OTHER_ACCOUNT_ERROR: &str = "signed into another account, not changing settings sync";
+const OTHER_ACCOUNT_ERROR: &str =
+    "no longer signed into the account these devices belong to, not changing settings sync";
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SyncState {
     pub format_version: u64,
-    #[serde(default)]
-    pub user_id: Option<u64>,
+    pub user_id: Option<u32>,
     #[serde(default)]
     pub consented: bool,
     pub group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
     pub base: Option<SyncBase>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_pushes: Vec<PendingPush>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_apply: Option<PendingApply>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force_first_sync: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_server_bump: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PendingPush {
+    pub operation_id: String,
+    pub group_id: String,
+    pub expected_version: u64,
+    pub base: SyncBase,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reused: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingApply {
+    pub group_id: String,
+    pub expected_settings_hash: String,
+    pub target_settings_hash: String,
+    pub next_base: SyncBase,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncBase {
-    pub document_id: String,
     pub server_version: u64,
     pub schema_epoch: u64,
     pub doc: Value,
@@ -86,9 +128,8 @@ pub enum FirstSyncChoice {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FirstSyncPreview {
-    pub account_id: u64,
+    pub account_id: u32,
     pub group_id: String,
-    pub remote_document_id: Option<String>,
     pub remote_version: Option<u64>,
     pub local: PathMap,
     pub remote: PathMap,
@@ -106,65 +147,71 @@ impl FirstSyncPreview {
         ])
     }
 
-    pub fn merge(&self, choice: FirstSyncChoice) -> ThreeWayMerge {
-        let replaced_with = match choice {
-            FirstSyncChoice::ReplaceRemote => &self.local,
-            FirstSyncChoice::ReplaceLocal => &self.remote,
-            FirstSyncChoice::Merge => {
-                return merge_three_way(&PathMap::new(), &self.local, &self.remote);
-            }
-        };
-        let mut merged = replaced_with.clone();
-        union_exclusion_lists(&mut merged, &self.local, &self.remote);
-        ThreeWayMerge {
-            merged,
-            conflicts: Vec::new(),
-        }
+    pub fn changes(&self, choice: FirstSyncChoice) -> (Vec<SyncOp>, Vec<SyncOp>) {
+        let merged = self.merge(choice).merged;
+        (
+            diff_paths(&self.local, &merged),
+            diff_paths(&self.remote, &merged),
+        )
     }
 
-    pub fn local_changes(&self, choice: FirstSyncChoice) -> Vec<SyncOp> {
-        diff_paths(&self.local, &self.merge(choice).merged)
+    pub(crate) fn merge(&self, choice: FirstSyncChoice) -> ThreeWayMerge {
+        first_sync_merge(&self.local, &self.remote, choice, |local, remote| {
+            merge_three_way(&PathMap::new(), local, remote)
+        })
     }
 
-    pub fn remote_changes(&self, choice: FirstSyncChoice) -> Vec<SyncOp> {
-        diff_paths(&self.remote, &self.merge(choice).merged)
+    fn merge_with(&self, strategy: &dyn SyncStrategy, choice: FirstSyncChoice) -> ThreeWayMerge {
+        first_sync_merge(&self.local, &self.remote, choice, |local, remote| {
+            strategy.merge(&PathMap::new(), local, local, remote)
+        })
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
 pub struct SyncedSettingsHistory {
-    pub account_id: u64,
+    pub account_id: u32,
     pub group_id: Option<String>,
-    pub revisions: Vec<SyncedSettingsRevision>,
+    pub revisions: Vec<SyncedSettingsRevisionSummary>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
 pub struct SyncedSettingsHosts {
-    pub account_id: u64,
+    pub account_id: u32,
     pub hosts: Vec<SyncedSettingsHost>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PendingDecision {
-    Consent,
+    Consent {
+        account_id: u32,
+    },
     JoinGroup {
-        account_id: u64,
+        account_id: u32,
         hosts: Vec<SyncedSettingsHost>,
     },
     FirstSync(FirstSyncPreview),
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct Conflict {
+    pub path: SyncPath,
+    pub local: Option<Value>,
+    pub local_unredacted: Option<Value>,
+    pub remote: Option<Value>,
+    pub changed_by: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ConflictBatch {
-    pub account_id: u64,
+    pub account_id: u32,
     pub group_id: String,
     pub conflicts: Vec<Conflict>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PauseReason {
+    UnverifiableApply,
     RepeatedConflicts,
-    ApplyFailed,
+    PendingPushLimit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,7 +219,7 @@ pub enum SyncActivity {
     Off,
     FeatureUnavailable,
     SignedOut,
-    Paused,
+    Paused(PauseReason),
     WaitingForDecision,
     Failing,
     On,
@@ -180,88 +227,19 @@ pub enum SyncActivity {
 
 #[derive(Debug, Clone)]
 pub enum SettingsSyncEvent {
-    ConflictsResolved(ConflictBatch),
+    ConflictsResolved,
     Paused(PauseReason),
     UpdateRequired,
     MigrationRequired,
     DecisionRequired,
-    SyncFailed(String),
+    SyncFailed,
     Erased,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Default)]
 pub struct SettingsSyncStatus {
-    pub last_synced_at: Option<SystemTime>,
     pub last_error: Option<String>,
-}
-
-#[derive(Debug)]
-struct InvalidLocalDocument;
-
-#[derive(Debug)]
-struct MigrationRequired;
-
-#[derive(Debug)]
-struct UpdateRequired;
-
-struct LoadedState {
-    state: Option<SyncState>,
-    text: String,
-}
-
-struct StateSnapshot {
-    state: SyncState,
-    text: String,
-}
-
-impl std::fmt::Display for InvalidLocalDocument {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "the settings file cannot be synced until it parses")
-    }
-}
-
-impl std::fmt::Display for MigrationRequired {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "settings.json uses deprecated settings, update it to the current format to sync"
-        )
-    }
-}
-
-impl std::error::Error for MigrationRequired {}
-
-impl std::error::Error for UpdateRequired {}
-
-impl std::fmt::Display for UpdateRequired {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "the synced settings were saved by a newer version of Zed, update Zed to sync"
-        )
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SyncTrigger {
-    Debounced,
-    Immediate,
-}
-
-struct ApprovedFirstSync {
-    preview: FirstSyncPreview,
-    choice: FirstSyncChoice,
-}
-
-struct CycleOutcome {
-    group_id: String,
-    remote: Option<SyncedSettings>,
-    base_paths: PathMap,
-    merged: PathMap,
-    conflicts: Vec<Conflict>,
-    new_base: Option<SyncBase>,
-    exclusions: ExclusionSet,
-    used_approval: Option<FirstSyncPreview>,
+    last_synced: BTreeMap<u32, SystemTime>,
 }
 
 pub struct SettingsSyncEngine {
@@ -271,27 +249,41 @@ pub struct SettingsSyncEngine {
     state_file_path: PathBuf,
     strategy: Option<Arc<dyn SyncStrategy>>,
     state: Option<SyncState>,
-    last_self_write: Option<String>,
-    paused: bool,
+    last_seen_text: Option<String>,
+    pause_reason: Option<PauseReason>,
     pending_decision: Option<PendingDecision>,
     approved_first_sync: Option<ApprovedFirstSync>,
     recent_conflicts: Option<ConflictBatch>,
+    unannounced_conflict_paths: BTreeSet<SyncPath>,
     status: SettingsSyncStatus,
     update_required_notified: bool,
     migration_required_notified: bool,
     cloud_unavailable: bool,
     flag_gate_notified: bool,
-    flag_enabled: bool,
+    signed_in_account: Option<u32>,
+    syncing_account: Option<u32>,
+    last_sync_enabled: bool,
+    websocket_connected: bool,
     failure_notified: bool,
     hosts_revision: u64,
     state_generation: u64,
+    account_lifecycle_generation: u64,
     state_write_lock: Arc<Mutex<()>>,
     erase_in_flight: bool,
-    erase_task: Task<()>,
+    state_load_task: Task<()>,
     membership_changes_in_flight: usize,
     owned_tasks: BTreeMap<usize, Task<()>>,
     next_owned_task_id: usize,
     sync_tx: mpsc::UnboundedSender<SyncTrigger>,
+    #[cfg(test)]
+    after_pending_apply_stage_hook: Option<Box<dyn FnOnce() -> LocalBoxFuture<'static, ()>>>,
+    #[cfg(test)]
+    before_apply_write_hook: Option<Box<dyn FnOnce() -> LocalBoxFuture<'static, ()>>>,
+    #[cfg(test)]
+    after_pending_push_persist_hook: Option<Box<dyn FnOnce() -> LocalBoxFuture<'static, ()>>>,
+    #[cfg(test)]
+    before_reconcile_pending_apply_persist_hook:
+        Option<Box<dyn FnOnce() -> LocalBoxFuture<'static, ()>>>,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -299,125 +291,144 @@ pub struct SettingsSyncEngine {
 impl EventEmitter<SettingsSyncEvent> for SettingsSyncEngine {}
 
 impl SettingsSyncEngine {
-    pub fn new(
-        server: Arc<dyn SettingsSyncServer>,
-        fs: Arc<dyn Fs>,
-        document: SyncedDocument,
-        state_file_path: PathBuf,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let (sync_tx, mut sync_rx) = mpsc::unbounded();
-
-        let (mut document_file_rx, document_file_watcher) = watch_config_file(
-            cx.background_executor(),
-            fs.clone(),
-            document.file_path.clone(),
-        );
-        let watch_task = cx.spawn(async move |engine, cx| {
-            let _document_file_watcher = document_file_watcher;
-            while let Some(content) = document_file_rx.next().await {
-                let update_result = engine.update(cx, |engine, cx| {
-                    if engine.last_self_write.as_deref() == Some(content.as_str()) {
-                        engine.last_self_write = None;
-                    } else {
-                        engine.schedule_sync(cx);
-                    }
-                });
-                if update_result.is_err() {
-                    break;
-                }
-            }
-        });
-
-        let sync_task = cx.spawn(async move |engine, cx| {
-            while let Some(trigger) = sync_rx.next().await {
-                let mut immediate = trigger == SyncTrigger::Immediate;
-                while let Ok(trigger) = sync_rx.try_recv() {
-                    immediate |= trigger == SyncTrigger::Immediate;
-                }
-                if !immediate {
-                    cx.background_executor().timer(SYNC_DEBOUNCE).await;
-                    while sync_rx.try_recv().is_ok() {}
-                }
-                if engine.upgrade().is_none() {
-                    break;
-                }
-                let result = Self::run_sync(&engine, cx).await;
-                if let Err(error) = &result {
-                    log::error!("settings sync: sync cycle failed: {error:#}");
-                }
-                if engine
-                    .update(cx, |engine, cx| engine.record_cycle_result(result, cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
-
-        Self {
-            fs,
-            server,
-            document,
-            state_file_path,
-            strategy: None,
-            state: None,
-            last_self_write: None,
-            paused: false,
-            pending_decision: None,
-            approved_first_sync: None,
-            recent_conflicts: None,
-            status: SettingsSyncStatus::default(),
-            update_required_notified: false,
-            migration_required_notified: false,
-            cloud_unavailable: false,
-            flag_gate_notified: false,
-            flag_enabled: cx.has_flag::<SettingsSyncFeatureFlag>(),
-            failure_notified: false,
-            hosts_revision: 0,
-            state_generation: 0,
-            state_write_lock: Arc::default(),
-            erase_in_flight: false,
-            erase_task: Task::ready(()),
-            membership_changes_in_flight: 0,
-            owned_tasks: BTreeMap::new(),
-            next_owned_task_id: 0,
-            sync_tx,
-            _tasks: Vec::from([watch_task, sync_task]),
-            _subscriptions: Vec::from([
-                cx.observe_global::<FeatureFlagStore>(Self::handle_flag_inputs_changed),
-                cx.observe_global::<SettingsStore>(Self::handle_flag_inputs_changed),
-            ]),
+    pub fn retry(&mut self, cx: &mut Context<Self>) {
+        if self.pause_reason == Some(PauseReason::RepeatedConflicts)
+            || self.pause_reason == Some(PauseReason::PendingPushLimit)
+        {
+            self.pause_reason = None;
         }
+        self.failure_notified = false;
+        self.update_required_notified = false;
+        self.migration_required_notified = false;
+        self.sync_now();
+        cx.notify();
     }
 
-    pub fn schedule_sync(&mut self, _cx: &mut Context<Self>) {
-        self.send_trigger(SyncTrigger::Debounced);
+    pub fn reset_pending_pushes_and_reconcile(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        if let Err(error) = self.ensure_no_lifecycle_op_in_flight() {
+            return Task::ready(Err(error));
+        }
+        let Some(account_id) = self.server.account_id() else {
+            return Task::ready(Err(anyhow::anyhow!("not signed in")));
+        };
+        self.mutate_account_state(
+            account_id,
+            cx,
+            |state| {
+                state.clear_sync_progress();
+                state.force_first_sync = true;
+                state.require_server_bump = true;
+            },
+            move |engine| engine.clear_group_runtime_state(Some(account_id)),
+        )
     }
 
-    pub fn sync_now(&mut self, _cx: &mut Context<Self>) {
-        self.send_trigger(SyncTrigger::Immediate);
+    pub fn paused(&self) -> bool {
+        self.pause_reason.is_some()
     }
 
-    pub fn pause(&mut self) {
-        self.paused = true;
+    pub fn pause_reason(&self) -> Option<PauseReason> {
+        self.pause_reason
     }
 
-    pub fn unpause(&mut self, cx: &mut Context<Self>) {
-        self.paused = false;
-        self.sync_now(cx);
+    #[cfg(test)]
+    pub(crate) fn set_after_pending_apply_stage_hook(
+        &mut self,
+        hook: impl FnOnce() -> LocalBoxFuture<'static, ()> + 'static,
+    ) {
+        self.after_pending_apply_stage_hook = Some(Box::new(hook));
     }
 
-    pub fn is_paused(&self) -> bool {
-        self.paused
+    #[cfg(test)]
+    pub(crate) fn set_before_apply_write_hook(
+        &mut self,
+        hook: impl FnOnce() -> LocalBoxFuture<'static, ()> + 'static,
+    ) {
+        self.before_apply_write_hook = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_after_pending_push_persist_hook(
+        &mut self,
+        hook: impl FnOnce() -> LocalBoxFuture<'static, ()> + 'static,
+    ) {
+        self.after_pending_push_persist_hook = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_reconcile_pending_apply_persist_hook(
+        &mut self,
+        hook: impl FnOnce() -> LocalBoxFuture<'static, ()> + 'static,
+    ) {
+        self.before_reconcile_pending_apply_persist_hook = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn state_write_lock(&self) -> Arc<Mutex<()>> {
+        self.state_write_lock.clone()
+    }
+
+    pub fn is_websocket_connected(&self) -> bool {
+        self.websocket_connected
+    }
+
+    pub fn update_required_notified(&self) -> bool {
+        self.update_required_notified
+    }
+
+    pub fn migration_required_notified(&self) -> bool {
+        self.migration_required_notified
     }
 
     pub fn state(&self) -> Option<&SyncState> {
-        self.state.as_ref()
+        let account_id = self.server.account_id()?;
+        self.state
+            .as_ref()
+            .filter(|state| state.user_id == Some(account_id))
+    }
+
+    pub fn ensure_state_loaded(&mut self, cx: &mut Context<Self>) {
+        if self.state.is_some() {
+            return;
+        }
+        let fs = self.fs.clone();
+        let state_file_path = self.state_file_path.clone();
+        let generation = self.state_generation;
+        self.state_load_task = cx.spawn(async move |engine, cx| {
+            let loaded_state = match load_state_file(fs.as_ref(), &state_file_path).await {
+                Ok(loaded_state) => loaded_state,
+                Err(error) => {
+                    log::warn!("settings sync: failed to load the sync state: {error:#}");
+                    return;
+                }
+            };
+            let state = match loaded_state {
+                LoadedStateFile::Present { state, .. } => Some(state),
+                LoadedStateFile::Missing => Some(SyncState::default()),
+                LoadedStateFile::Corrupt { .. } => None,
+                LoadedStateFile::UpdateRequired => return,
+            };
+            engine
+                .update(cx, |engine, cx| {
+                    if engine.state.is_none() && engine.state_generation == generation {
+                        engine.state = state;
+                        cx.notify();
+                    }
+                })
+                .ok();
+        });
     }
 
     pub fn status(&self) -> &SettingsSyncStatus {
         &self.status
+    }
+
+    pub fn last_synced_at(&self) -> Option<SystemTime> {
+        let account_id = self.server.account_id()?;
+        self.status.last_synced.get(&account_id).copied()
     }
 
     pub fn activity(&self, cx: &App) -> SyncActivity {
@@ -427,8 +438,8 @@ impl SettingsSyncEngine {
             SyncActivity::FeatureUnavailable
         } else if !self.server.is_ready() {
             SyncActivity::SignedOut
-        } else if self.paused {
-            SyncActivity::Paused
+        } else if let Some(reason) = self.pause_reason {
+            SyncActivity::Paused(reason)
         } else if self.pending_decision.is_some() {
             SyncActivity::WaitingForDecision
         } else if self.status.last_error.is_some() {
@@ -443,14 +454,16 @@ impl SettingsSyncEngine {
     }
 
     pub fn recent_conflicts(&self) -> Option<&ConflictBatch> {
-        self.recent_conflicts.as_ref()
+        self.recent_conflicts
+            .as_ref()
+            .filter(|recent| self.in_group(recent.account_id, &recent.group_id))
     }
 
     pub fn this_system_id(&self) -> Option<String> {
         self.server.system_id()
     }
 
-    pub fn account_id(&self) -> Option<u64> {
+    pub fn account_id(&self) -> Option<u32> {
         self.server.account_id()
     }
 
@@ -458,63 +471,21 @@ impl SettingsSyncEngine {
         self.hosts_revision
     }
 
-    pub fn effective_exclusions(&self, cx: &App) -> Vec<String> {
-        let user_settings = cx
-            .global::<SettingsStore>()
-            .raw_user_settings()
-            .and_then(|user_settings| serde_json::to_value(user_settings).ok());
-        let base_doc = self
-            .state
-            .as_ref()
-            .and_then(|state| state.base.as_ref())
-            .map(|base| &base.doc);
-        let mut exclusions = ExclusionSet::default();
-        for exclusion in BUILT_IN_EXCLUSIONS {
-            exclusions.insert(ExclusionPattern::from_segments(exclusion.iter().copied()));
-        }
-        for doc in user_settings.iter().chain(base_doc) {
-            exclusions.extend_from_doc(doc);
-        }
-        exclusions.pointers()
+    pub fn membership_change_in_flight(&self) -> bool {
+        self.membership_changes_in_flight > 0 || self.erase_in_flight
     }
 
-    pub fn clear_pending_decision(&mut self, cx: &mut Context<Self>) {
-        self.approved_first_sync = None;
-        if self.pending_decision.take().is_some() {
-            cx.notify();
-        }
-    }
-
-    pub fn accept_consent(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
-        let Some(account_id) = self.server.account_id() else {
-            return Task::ready(Err(anyhow::anyhow!("not signed in")));
-        };
-        let fs = self.fs.clone();
-        let state_file_path = self.state_file_path.clone();
-        let state_write_lock = self.state_write_lock.clone();
-        self.spawn_owned(cx, async move |engine, cx| {
-            let _state_write_guard = state_write_lock.lock().await;
-            let state = update_state(&engine, cx, fs.as_ref(), &state_file_path, |state| {
-                if state.user_id != Some(account_id) {
-                    *state = SyncState {
-                        user_id: Some(account_id),
-                        ..SyncState::default()
-                    };
-                }
-                state.format_version = SYNC_STATE_FORMAT_VERSION;
+    pub fn accept_consent(&mut self, account_id: u32, cx: &mut Context<Self>) -> Task<Result<()>> {
+        self.mutate_account_state(
+            account_id,
+            cx,
+            |state| {
                 state.consented = true;
-                true
-            })
-            .await?
-            .context("settings sync state is unavailable")?;
-            engine.update(cx, |engine, cx| {
-                engine.state_generation += 1;
-                engine.state = Some(state);
+            },
+            |engine| {
                 engine.pending_decision = None;
-                cx.notify();
-                engine.sync_now(cx);
-            })
-        })
+            },
+        )
     }
 
     pub fn choose_first_sync(
@@ -526,31 +497,47 @@ impl SettingsSyncEngine {
         self.approved_first_sync = Some(ApprovedFirstSync { preview, choice });
         self.pending_decision = None;
         cx.notify();
-        self.sync_now(cx);
+        self.sync_now();
     }
 
     pub fn join_group(
         &mut self,
-        account_id: u64,
+        account_id: u32,
         group: SyncedSettingsGroupTarget,
         label: String,
         cx: &mut Context<Self>,
     ) -> Task<Result<SyncedSettingsHost>> {
-        if self.server.account_id() != Some(account_id) {
-            return Task::ready(Err(anyhow::anyhow!(OTHER_ACCOUNT_ERROR)));
-        }
-        self.begin_membership_change();
-        let server = self.server.clone();
-        self.spawn_owned(cx, async move |engine, cx| {
-            let result = server
+        self.run_membership_change(account_id, cx, async move |server| {
+            server
                 .join_group(account_id, JoinSyncedSettingsGroupBody { label, group })
-                .await;
-            if result.is_ok() {
-                engine.update(cx, |engine, cx| engine.bump_hosts_revision(cx))?;
-            }
-            let new_group_id = result.as_ref().ok().map(|host| Some(host.group_id.clone()));
-            Self::finish_membership_change(&engine, cx, account_id, new_group_id).await?;
-            result
+                .await
+        })
+    }
+
+    pub fn move_current_host(
+        &mut self,
+        account_id: u32,
+        expected_device_id: String,
+        expected_current_group_id: String,
+        group: SyncedSettingsGroupTarget,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<SyncedSettingsHost>> {
+        let Some(host_system_id) = self.server.system_id() else {
+            return Task::ready(Err(anyhow::anyhow!("this device has no system id")));
+        };
+        self.run_membership_change(account_id, cx, async move |server| {
+            server
+                .update_host(
+                    account_id,
+                    &host_system_id,
+                    UpdateSyncedSettingsHostBody {
+                        label: None,
+                        group: Some(group),
+                        expected_device_id,
+                        expected_current_group_id: Some(expected_current_group_id),
+                    },
+                )
+                .await
         })
     }
 
@@ -565,61 +552,33 @@ impl SettingsSyncEngine {
 
     pub fn update_host(
         &mut self,
-        account_id: u64,
+        account_id: u32,
         host_system_id: String,
         body: UpdateSyncedSettingsHostBody,
         cx: &mut Context<Self>,
     ) -> Task<Result<SyncedSettingsHost>> {
-        if self.server.account_id() != Some(account_id) {
-            return Task::ready(Err(anyhow::anyhow!(OTHER_ACCOUNT_ERROR)));
-        }
-        let moves_this_device =
-            body.group.is_some() && self.server.system_id().as_ref() == Some(&host_system_id);
-        if moves_this_device {
-            self.begin_membership_change();
-        }
-        let server = self.server.clone();
-        self.spawn_owned(cx, async move |engine, cx| {
-            let result = server.update_host(account_id, &host_system_id, body).await;
-            if result.is_ok() {
-                engine.update(cx, |engine, cx| engine.bump_hosts_revision(cx))?;
-            }
-            if moves_this_device {
-                let new_group_id = result.as_ref().ok().map(|host| Some(host.group_id.clone()));
-                Self::finish_membership_change(&engine, cx, account_id, new_group_id).await?;
-            } else {
-                engine.update(cx, |engine, cx| engine.sync_now(cx))?;
-            }
-            result
+        self.host_operation(account_id, cx, async move |server| {
+            server.update_host(account_id, &host_system_id, body).await
         })
     }
 
     pub fn remove_host(
         &mut self,
-        account_id: u64,
+        account_id: u32,
         host_system_id: String,
+        expected_device_id: String,
+        expected_current_group_id: String,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        if self.server.account_id() != Some(account_id) {
-            return Task::ready(Err(anyhow::anyhow!(OTHER_ACCOUNT_ERROR)));
-        }
-        let removes_this_device = self.server.system_id().as_ref() == Some(&host_system_id);
-        if removes_this_device {
-            self.begin_membership_change();
-        }
-        let server = self.server.clone();
-        self.spawn_owned(cx, async move |engine, cx| {
-            let result = server.delete_host(account_id, &host_system_id).await;
-            if result.is_ok() {
-                engine.update(cx, |engine, cx| engine.bump_hosts_revision(cx))?;
-            }
-            if removes_this_device {
-                let new_group_id = result.as_ref().ok().map(|()| None);
-                Self::finish_membership_change(&engine, cx, account_id, new_group_id).await?;
-            } else {
-                engine.update(cx, |engine, cx| engine.sync_now(cx))?;
-            }
-            result
+        self.host_operation(account_id, cx, async move |server| {
+            server
+                .delete_host(
+                    account_id,
+                    &host_system_id,
+                    &expected_device_id,
+                    &expected_current_group_id,
+                )
+                .await
         })
     }
 
@@ -639,8 +598,8 @@ impl SettingsSyncEngine {
 
     pub fn restore_revision(
         &mut self,
-        revision: SyncedSettingsRevision,
-        account_id: u64,
+        version: u64,
+        account_id: u32,
         group_id: String,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
@@ -650,38 +609,23 @@ impl SettingsSyncEngine {
             )));
         }
         let generation = self.state_generation;
+        let server = self.server.clone();
+        let kind = self.document.kind;
         self.spawn_owned(cx, async move |engine, cx| {
+            let fetched = server.get_revision(account_id, kind, version).await?;
+            anyhow::ensure!(
+                fetched.group_id == group_id,
+                "this history belongs to another sync group, not restoring it"
+            );
+            let revision = fetched.revision;
             Self::write_local_target(
                 &engine,
                 cx,
-                move |engine, _| {
-                    engine.fence_holds(generation) && engine.in_group(account_id, &group_id)
-                },
+                generation,
+                account_id,
+                group_id,
                 move |strategy, local_full, exclusions| {
-                    anyhow::ensure!(
-                        revision.schema_epoch <= strategy.schema_epoch(),
-                        "version {} was saved by a newer version of Zed, update Zed to restore it",
-                        revision.version
-                    );
-                    let doc = if revision.schema_epoch < strategy.schema_epoch() {
-                        strategy.migrate_doc(&revision.doc)?
-                    } else {
-                        revision.doc
-                    };
-                    let mut exclusions = exclusions.clone();
-                    exclusions.extend_from_doc(&doc);
-                    let mut revision_paths = strategy.flatten(&doc);
-                    exclusions.strip(&mut revision_paths);
-                    let (mut target, dropped) =
-                        exclusions.restore_reporting_drops(local_full, &revision_paths);
-                    if let Some(path) = dropped.first() {
-                        anyhow::bail!(
-                            "version {} replaces {path}, which holds settings excluded on this device, not restoring it",
-                            revision.version
-                        );
-                    }
-                    union_exclusion_lists(&mut target, local_full, &revision_paths);
-                    Ok(target)
+                    build_restored_target(revision, strategy, local_full, exclusions)
                 },
             )
             .await
@@ -690,50 +634,39 @@ impl SettingsSyncEngine {
 
     pub fn revert_conflicts(
         &mut self,
-        batch: ConflictBatch,
+        paths: &[SyncPath],
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        if !self.in_group(batch.account_id, &batch.group_id) {
+        let Some(recent) = &self.recent_conflicts else {
+            return Task::ready(Ok(()));
+        };
+        if !self.in_group(recent.account_id, &recent.group_id) {
             return Task::ready(Err(anyhow::anyhow!(
                 "these conflicts belong to another account or sync group, not reverting them"
             )));
         }
-        let reverted_paths = batch
+        let paths = paths.iter().collect::<BTreeSet<_>>();
+        let conflicts = recent
             .conflicts
             .iter()
-            .map(|conflict| conflict.path.clone())
+            .filter(|conflict| paths.contains(&conflict.path))
+            .cloned()
             .collect::<Vec<_>>();
-        let (account_id, group_id) = (batch.account_id, batch.group_id.clone());
+        let reverted_paths = conflicts
+            .iter()
+            .map(|conflict| conflict.path.clone())
+            .collect::<BTreeSet<_>>();
+        let (account_id, group_id) = (recent.account_id, recent.group_id.clone());
         let generation = self.state_generation;
         self.spawn_owned(cx, async move |engine, cx| {
             Self::write_local_target(
                 &engine,
                 cx,
-                move |engine, _| {
-                    engine.fence_holds(generation) && engine.in_group(account_id, &group_id)
-                },
+                generation,
+                account_id,
+                group_id,
                 move |_, local_full, exclusions| {
-                    let mut synced_local = local_full.clone();
-                    exclusions.strip(&mut synced_local);
-                    if let Some(changed) = batch.conflicts.iter().find(|conflict| {
-                        synced_local.get(&conflict.path) != conflict.remote.as_ref()
-                    }) {
-                        anyhow::bail!(
-                            "{} changed since the conflict, not reverting it",
-                            changed.path
-                        );
-                    }
-                    let mut target = local_full.clone();
-                    for conflict in batch.conflicts {
-                        target.retain(|path, _| {
-                            !path.starts_with(&conflict.path) && !conflict.path.starts_with(path)
-                        });
-                        if let Some(value) = conflict.local {
-                            target.insert(conflict.path, value);
-                        }
-                    }
-                    exclusions.strip(&mut target);
-                    Ok(exclusions.restore(local_full, &target))
+                    build_reverted_target(conflicts, local_full, exclusions)
                 },
             )
             .await?;
@@ -742,8 +675,12 @@ impl SettingsSyncEngine {
                     recent
                         .conflicts
                         .retain(|conflict| !reverted_paths.contains(&conflict.path));
+                    engine
+                        .unannounced_conflict_paths
+                        .retain(|path| !reverted_paths.contains(path));
                     if recent.conflicts.is_empty() {
                         engine.recent_conflicts = None;
+                        engine.unannounced_conflict_paths.clear();
                     }
                 }
                 cx.notify();
@@ -754,108 +691,377 @@ impl SettingsSyncEngine {
     pub fn erase_cloud_data(
         &mut self,
         scope: SyncedSettingsErasureScope,
-        account_id: u64,
+        account_id: u32,
         expected_group_id: Option<String>,
+        expected_device_id: Option<String>,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        if self.erase_in_flight {
-            return Task::ready(Err(anyhow::anyhow!("an erase is already in progress")));
-        }
-        if self.server.account_id() != Some(account_id) {
-            return Task::ready(Err(anyhow::anyhow!(
-                "signed into another account, not erasing"
-            )));
+        if let Err(error) = self.ensure_lifecycle_ready(account_id) {
+            return Task::ready(Err(error));
         }
         if scope == SyncedSettingsErasureScope::Group && expected_group_id.is_none() {
             return Task::ready(Err(anyhow::anyhow!(
                 "this device is not in a sync group, nothing to erase"
             )));
         }
+        let expected_device_id = if scope == SyncedSettingsErasureScope::Group {
+            let Some(device_id) = expected_device_id
+                .filter(|device_id| !device_id.is_empty())
+                .or_else(|| {
+                    self.state
+                        .as_ref()
+                        .filter(|state| {
+                            state.user_id == Some(account_id)
+                                && state.group_id.as_deref() == expected_group_id.as_deref()
+                        })
+                        .and_then(|state| state.device_id.clone())
+                        .filter(|device_id| !device_id.is_empty())
+                })
+            else {
+                return Task::ready(Err(anyhow::anyhow!(
+                    "this device is not registered in that sync group, review the sync status and try again"
+                )));
+            };
+            Some(device_id)
+        } else {
+            None
+        };
         self.erase_in_flight = true;
-        self.state_generation += 1;
-        let (result_tx, result_rx) = oneshot::channel();
+        cx.notify();
+        let lifecycle_generation = self.account_lifecycle_generation;
         let server = self.server.clone();
         let fs = self.fs.clone();
         let state_file_path = self.state_file_path.clone();
         let state_write_lock = self.state_write_lock.clone();
-        self.erase_task = cx.spawn(async move |engine, cx| {
+        self.spawn_owned(cx, async move |engine, cx| {
             let result = async {
-                server.erase(account_id, scope, expected_group_id).await?;
-                let state = SyncState {
-                    format_version: SYNC_STATE_FORMAT_VERSION,
-                    user_id: Some(account_id),
-                    ..SyncState::default()
+                server
+                    .erase(
+                        account_id,
+                        scope,
+                        expected_group_id.as_deref(),
+                        expected_device_id.as_deref(),
+                    )
+                    .await?;
+                let Some(state) = update_state_locked(
+                    fs.as_ref(),
+                    &state_file_path,
+                    &state_write_lock,
+                    cx,
+                    |persisted_state| {
+                        if server.account_id() != Some(account_id)
+                            || persisted_state
+                                .user_id
+                                .is_some_and(|other| other != account_id)
+                        {
+                            return Ok(false);
+                        }
+                        *persisted_state = SyncState::for_account(account_id);
+                        Ok(true)
+                    },
+                )
+                .await
+                .context(
+                    "the cloud copy is erased, but the sync state could not be saved on this device",
+                )?
+                else {
+                    return Ok(());
                 };
-                let _state_write_guard = state_write_lock.lock().await;
-                persist_state(fs.as_ref(), &state_file_path, None, &state).await?;
-                engine.update(cx, |engine, cx| {
+                let switched_off = engine.update(cx, |engine, cx| {
+                    if engine.server.account_id() != Some(account_id) {
+                        return None;
+                    }
+                    let should_switch_off =
+                        engine.account_lifecycle_generation == lifecycle_generation;
                     engine.state_generation += 1;
+                    engine.account_lifecycle_generation += 1;
                     engine.state = Some(state);
-                    engine.pending_decision = None;
-                    engine.approved_first_sync = None;
-                    engine.recent_conflicts = None;
-                    engine.status = SettingsSyncStatus::default();
-                    settings::update_settings_file(engine.fs.clone(), cx, |content, _| {
-                        content.settings_sync.get_or_insert_default().enabled = Some(false);
-                    });
-                    cx.emit(SettingsSyncEvent::Erased);
+                    engine.clear_group_runtime_state(Some(account_id));
                     cx.notify();
-                })
+                    if !should_switch_off {
+                        return None;
+                    }
+                    if !sync_enabled(cx) {
+                        cx.emit(SettingsSyncEvent::Erased);
+                        return None;
+                    }
+                    let post_erase_lifecycle_generation = engine.account_lifecycle_generation;
+                    let engine_weak = cx.entity().downgrade();
+                    Some(set_sync_enabled_if(
+                        false,
+                        fs.clone(),
+                        move |cx| {
+                            engine_weak
+                                .read_with(cx, |engine, _| {
+                                    engine.account_lifecycle_generation
+                                        == post_erase_lifecycle_generation
+                                        && engine.server.account_id() == Some(account_id)
+                                })
+                                .unwrap_or(false)
+                        },
+                        cx,
+                    ))
+                })?;
+                if let Some(switched_off) = switched_off {
+                    let switched_off = switched_off.await.context(
+                        "the cloud copy is erased, but settings sync could not be turned off on this device",
+                    )?;
+                    if switched_off {
+                        engine.update(cx, |engine, cx| {
+                            if engine.server.account_id() == Some(account_id) {
+                                cx.emit(SettingsSyncEvent::Erased);
+                            }
+                        })?;
+                    }
+                }
+                Ok(())
             }
             .await;
-            engine
-                .update(cx, |engine, cx| {
-                    engine.erase_in_flight = false;
-                    if result.is_err() {
-                        engine.sync_now(cx);
-                    }
-                })
-                .ok();
-            result_tx.send(result).ok();
-        });
-        cx.background_spawn(async move {
-            result_rx
-                .await
-                .context("the erase was interrupted before it finished")?
+            engine.update(cx, |engine, cx| {
+                engine.erase_in_flight = false;
+                cx.notify();
+                if result.is_err() || syncing_account(engine.server.as_ref(), cx).is_some() {
+                    engine.sync_now();
+                }
+            })?;
+            result
         })
     }
 
-    pub fn handle_remote_changed(
-        &mut self,
-        group_id: &str,
-        kind: &str,
-        version: u64,
-        document_id: &str,
+    pub(crate) fn new(
+        server: Arc<dyn SettingsSyncServer>,
+        fs: Arc<dyn Fs>,
+        document: SyncedDocument,
+        state_file_path: PathBuf,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Self {
+        fs.register_coordinated_write_lock(
+            document.file_path.clone(),
+            state_write_lock_path(&state_file_path),
+        );
+        let (sync_tx, sync_rx) = mpsc::unbounded();
+
+        let (mut document_file_rx, document_file_watcher) = watch_config_file(
+            cx.background_executor(),
+            fs.clone(),
+            document.file_path.clone(),
+        );
+        let watch_task = cx.spawn(async move |engine, cx| {
+            let _document_file_watcher = document_file_watcher;
+            while let Some(content) = document_file_rx.next().await {
+                let update_result = engine.update(cx, |engine, cx| {
+                    if engine.see_text(&content) {
+                        if engine.pause_reason.is_some()
+                            && engine.pause_reason != Some(PauseReason::PendingPushLimit)
+                        {
+                            engine.pause_reason = None;
+                            cx.notify();
+                        }
+                        engine.schedule_sync();
+                    }
+                });
+                if update_result.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let sync_task = cx.spawn(async move |engine, cx| {
+            Self::run_sync_loop(engine, sync_rx, cx).await;
+        });
+
+        let websocket_connected = server.is_websocket_connected();
+        let mut tasks = Vec::from([watch_task, sync_task]);
+        if let Some(mut websocket_updates) = server.websocket_status_updates() {
+            let websocket_task = cx.spawn(async move |engine, cx| {
+                let mut was_connected = websocket_connected;
+                while let Some(connected) = websocket_updates.next().await {
+                    let update_result = engine.update(cx, |engine, cx| {
+                        engine.websocket_connected = connected;
+                        cx.notify();
+                        if !was_connected && connected {
+                            engine.sync_now();
+                        } else if was_connected && !connected {
+                            engine.send_trigger(SyncTrigger::PollScheduleChanged);
+                        }
+                    });
+                    if update_result.is_err() {
+                        break;
+                    }
+                    was_connected = connected;
+                }
+            });
+            tasks.push(websocket_task);
+        }
+
+        let signed_in_account = server.account_id();
+        let syncing_account = syncing_account(server.as_ref(), cx);
+        let last_sync_enabled = sync_enabled(cx);
+        Self {
+            fs,
+            server,
+            document,
+            state_file_path,
+            strategy: None,
+            state: None,
+            last_seen_text: None,
+            pause_reason: None,
+            pending_decision: None,
+            approved_first_sync: None,
+            recent_conflicts: None,
+            unannounced_conflict_paths: BTreeSet::new(),
+            status: SettingsSyncStatus::default(),
+            update_required_notified: false,
+            migration_required_notified: false,
+            cloud_unavailable: false,
+            flag_gate_notified: false,
+            signed_in_account,
+            syncing_account,
+            last_sync_enabled,
+            websocket_connected,
+            failure_notified: false,
+            hosts_revision: 0,
+            state_generation: 0,
+            account_lifecycle_generation: 0,
+            state_write_lock: Arc::default(),
+            erase_in_flight: false,
+            state_load_task: Task::ready(()),
+            membership_changes_in_flight: 0,
+            owned_tasks: BTreeMap::new(),
+            next_owned_task_id: 0,
+            sync_tx,
+            #[cfg(test)]
+            after_pending_apply_stage_hook: None,
+            #[cfg(test)]
+            before_apply_write_hook: None,
+            #[cfg(test)]
+            after_pending_push_persist_hook: None,
+            #[cfg(test)]
+            before_reconcile_pending_apply_persist_hook: None,
+            _tasks: tasks,
+            _subscriptions: Vec::from([
+                cx.observe_global::<FeatureFlagStore>(Self::handle_inputs_changed),
+                cx.observe_global::<SettingsStore>(Self::handle_inputs_changed),
+            ]),
+        }
+    }
+
+    pub(crate) fn handle_inputs_changed(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        let current_account = self.server.account_id();
+        let account_changed = current_account != self.signed_in_account;
+        let syncing_account = syncing_account(self.server.as_ref(), cx);
+        let current_sync_enabled = sync_enabled(cx);
+        let sync_reenabled = !self.last_sync_enabled && current_sync_enabled;
+        self.last_sync_enabled = current_sync_enabled;
+        let syncing_account_changed = syncing_account != self.syncing_account;
+        if !syncing_account_changed && !account_changed && !sync_reenabled {
+            return;
+        }
+        if account_changed {
+            self.signed_in_account = current_account;
+            self.state_generation += 1;
+            self.account_lifecycle_generation += 1;
+            self.state = None;
+            self.owned_tasks.clear();
+            self.erase_in_flight = false;
+            self.membership_changes_in_flight = 0;
+            self.state_load_task = Task::ready(());
+            self.clear_group_runtime_state(None);
+        } else {
+            if sync_reenabled {
+                self.account_lifecycle_generation += 1;
+            }
+            if syncing_account_changed {
+                if self.syncing_account.is_some() {
+                    self.state_generation += 1;
+                }
+                self.pause_reason = None;
+                self.approved_first_sync = None;
+                self.pending_decision = None;
+                self.clear_failure();
+            }
+        }
+        self.syncing_account = syncing_account;
+        if account_changed || syncing_account_changed {
+            if syncing_account.is_some() && !self.erase_in_flight {
+                self.schedule_sync();
+            } else {
+                self.send_trigger(SyncTrigger::PollScheduleChanged);
+            }
+        }
+    }
+
+    pub(crate) fn handle_remote_invalidated(&mut self, cx: &mut Context<Self>) {
+        self.state_generation += 1;
+        self.bump_hosts_revision(cx);
+        self.schedule_sync();
+    }
+
+    pub(crate) fn schedule_sync(&mut self) {
+        self.send_trigger(SyncTrigger::Debounced);
+    }
+
+    pub(crate) fn pause(&mut self, reason: PauseReason, cx: &mut Context<Self>) {
+        self.pause_reason = Some(reason);
+        cx.emit(SettingsSyncEvent::Paused(reason));
+        cx.notify();
+    }
+
+    pub(crate) fn handle_remote_changed(&mut self, group_id: &str, kind: &str, version: u64) {
         if kind != self.document.kind {
             return;
         }
-        if let Some(state) = &self.state {
-            if state
+        if self.state.as_ref().is_some_and(|state| {
+            state
                 .group_id
                 .as_deref()
                 .is_some_and(|our_group_id| our_group_id != group_id)
-            {
-                return;
-            }
-            if state.base.as_ref().is_some_and(|base| {
-                base.document_id == document_id && base.server_version >= version
-            }) {
-                return;
-            }
+        }) {
+            return;
         }
-        self.schedule_sync(cx);
+        self.send_trigger(SyncTrigger::RemoteChanged { version });
     }
 
-    pub fn handle_remote_invalidated(&mut self, cx: &mut Context<Self>) {
-        self.bump_hosts_revision(cx);
-        self.schedule_sync(cx);
+    fn sync_now(&mut self) {
+        self.send_trigger(SyncTrigger::Immediate);
+    }
+
+    fn host_operation<T: Send + 'static>(
+        &mut self,
+        account_id: u32,
+        cx: &mut Context<Self>,
+        request: impl AsyncFnOnce(Arc<dyn SettingsSyncServer>) -> Result<T> + 'static,
+    ) -> Task<Result<T>> {
+        if self.server.account_id() != Some(account_id) {
+            return Task::ready(Err(anyhow::anyhow!(OTHER_ACCOUNT_ERROR)));
+        }
+        let server = self.server.clone();
+        self.spawn_owned(cx, async move |engine, cx| {
+            let result = request(server).await;
+            if result.is_ok() {
+                engine.update(cx, |engine, cx| engine.bump_hosts_revision(cx))?;
+            }
+            result
+        })
     }
 
     fn bump_hosts_revision(&mut self, cx: &mut Context<Self>) {
         self.hosts_revision += 1;
         cx.notify();
+    }
+
+    fn already_synced(&self, trigger: &SyncTrigger) -> bool {
+        match trigger {
+            SyncTrigger::PollScheduleChanged => true,
+            SyncTrigger::RemoteChanged { version } => self
+                .state
+                .as_ref()
+                .filter(|state| state.pending_apply.is_none())
+                .and_then(|state| state.base.as_ref())
+                .is_some_and(|base| base.server_version >= *version),
+            SyncTrigger::Debounced | SyncTrigger::Immediate => false,
+        }
     }
 
     fn fence_holds(&self, generation: u64) -> bool {
@@ -864,16 +1070,110 @@ impl SettingsSyncEngine {
             && self.membership_changes_in_flight == 0
     }
 
-    fn begin_membership_change(&mut self) {
-        self.state_generation += 1;
+    fn cycle_may_proceed(&self, generation: u64, account_id: u32, cx: &App) -> bool {
+        self.fence_holds(generation)
+            && syncing_account(self.server.as_ref(), cx) == Some(account_id)
+    }
+
+    fn ensure_no_lifecycle_op_in_flight(&self) -> Result<()> {
+        if self.erase_in_flight {
+            anyhow::bail!("an erase is already in progress");
+        }
+        if self.membership_changes_in_flight > 0 {
+            anyhow::bail!("a sync group change is already in progress");
+        }
+        Ok(())
+    }
+
+    fn ensure_lifecycle_ready(&self, account_id: u32) -> Result<()> {
+        self.ensure_no_lifecycle_op_in_flight()?;
+        if self.server.account_id() != Some(account_id) {
+            anyhow::bail!(OTHER_ACCOUNT_ERROR);
+        }
+        Ok(())
+    }
+
+    fn mutate_account_state(
+        &mut self,
+        account_id: u32,
+        cx: &mut Context<Self>,
+        mut mutate: impl FnMut(&mut SyncState) + 'static,
+        finish: impl FnOnce(&mut Self) + 'static,
+    ) -> Task<Result<()>> {
+        if let Err(error) = self.ensure_lifecycle_ready(account_id) {
+            return Task::ready(Err(error));
+        }
+        let fs = self.fs.clone();
+        let state_file_path = self.state_file_path.clone();
+        let state_write_lock = self.state_write_lock.clone();
+        self.spawn_owned(cx, async move |engine, cx| {
+            let Some(state) = update_state_locked(
+                fs.as_ref(),
+                &state_file_path,
+                &state_write_lock,
+                cx,
+                |state| {
+                    engine
+                        .read_with(cx, |engine, _| engine.ensure_lifecycle_ready(account_id))??;
+                    if state.user_id != Some(account_id) {
+                        *state = SyncState::for_account(account_id);
+                    }
+                    mutate(state);
+                    Ok(true)
+                },
+            )
+            .await?
+            else {
+                return Ok(());
+            };
+            engine.update(cx, |engine, cx| {
+                engine.ensure_lifecycle_ready(account_id)?;
+                engine.state_generation += 1;
+                engine.account_lifecycle_generation += 1;
+                engine.state = Some(state);
+                finish(engine);
+                cx.notify();
+                engine.sync_now();
+                Ok(())
+            })?
+        })
+    }
+
+    fn run_membership_change(
+        &mut self,
+        account_id: u32,
+        cx: &mut Context<Self>,
+        request: impl AsyncFnOnce(Arc<dyn SettingsSyncServer>) -> Result<SyncedSettingsHost> + 'static,
+    ) -> Task<Result<SyncedSettingsHost>> {
+        if let Err(error) = self.ensure_lifecycle_ready(account_id) {
+            return Task::ready(Err(error));
+        }
         self.membership_changes_in_flight += 1;
+        cx.notify();
+        let server = self.server.clone();
+        self.spawn_owned(cx, async move |engine, cx| {
+            let result = request(server).await;
+            if result.is_ok() {
+                engine.update(cx, |engine, cx| {
+                    engine.state_generation += 1;
+                    engine.account_lifecycle_generation += 1;
+                    engine.bump_hosts_revision(cx)
+                })?;
+            }
+            let new_membership = result
+                .as_ref()
+                .ok()
+                .map(|host| (host.group_id.clone(), host.id.clone()));
+            Self::finish_membership_change(&engine, cx, account_id, new_membership).await?;
+            result
+        })
     }
 
     async fn finish_membership_change(
         engine: &WeakEntity<Self>,
         cx: &mut AsyncApp,
-        account_id: u64,
-        new_group_id: Option<Option<String>>,
+        account_id: u32,
+        new_membership: Option<(String, String)>,
     ) -> Result<()> {
         let (fs, server, state_file_path, state_write_lock) =
             engine.read_with(cx, |engine, _| {
@@ -885,34 +1185,44 @@ impl SettingsSyncEngine {
                 )
             })?;
         let result = async {
-            let Some(new_group_id) = new_group_id else {
+            let Some((new_group_id, new_device_id)) = new_membership else {
                 return Ok(());
             };
-            let _state_write_guard = state_write_lock.lock().await;
-            let Some(state) = update_state(engine, cx, fs.as_ref(), &state_file_path, |state| {
-                if server.account_id() != Some(account_id) || state.user_id != Some(account_id) {
-                    return false;
-                }
-                state.group_id = new_group_id.clone();
-                state.base = None;
-                true
-            })
-            .await?
-            else {
-                return Ok(());
+            let update_result = update_state_locked(
+                fs.as_ref(),
+                &state_file_path,
+                &state_write_lock,
+                cx,
+                |state| {
+                    if server.account_id() != Some(account_id) || state.user_id != Some(account_id)
+                    {
+                        return Ok(false);
+                    }
+                    state.group_id = Some(new_group_id.clone());
+                    state.device_id = Some(new_device_id.clone());
+                    state.clear_sync_progress();
+                    Ok(true)
+                },
+            )
+            .await;
+            let next_state = match &update_result {
+                Ok(Some(state)) => Some(state.clone()),
+                Ok(None) | Err(_) => None,
             };
             engine.update(cx, |engine, _| {
-                engine.state = Some(state);
-                engine.pending_decision = None;
-                engine.approved_first_sync = None;
-            })
+                if engine.server.account_id() != Some(account_id) {
+                    return;
+                }
+                engine.state = next_state;
+                engine.clear_group_runtime_state(Some(account_id));
+            })?;
+            update_result.map(|_| ())
         }
         .await;
         engine.update(cx, |engine, cx| {
-            engine.state_generation += 1;
             engine.membership_changes_in_flight -= 1;
             cx.notify();
-            engine.sync_now(cx);
+            engine.sync_now();
         })?;
         result
     }
@@ -941,47 +1251,87 @@ impl SettingsSyncEngine {
     }
 
     fn send_trigger(&mut self, trigger: SyncTrigger) {
-        if self.paused {
-            return;
-        }
         self.sync_tx.unbounded_send(trigger).ok();
     }
 
-    fn record_cycle_result(&mut self, result: Result<()>, cx: &mut Context<Self>) {
+    fn record_cycle_result(&mut self, result: Result<CycleEnd>, cx: &mut Context<Self>) {
         match result {
-            Ok(()) => {
-                self.status.last_error = None;
-                self.failure_notified = false;
-                self.update_required_notified = false;
-                self.migration_required_notified = false;
-                self.cloud_unavailable = false;
-            }
+            Ok(CycleEnd::Abandoned) => return,
+            Ok(CycleEnd::Completed) => self.clear_failure(),
             Err(error) => {
-                let message = format!("{error:#}");
-                self.status.last_error = Some(message.clone());
-                self.cloud_unavailable = error.downcast_ref::<SyncNotImplementedError>().is_some();
+                self.status.last_error = Some(format!("{error:#}"));
+                self.cloud_unavailable = error.is::<SyncNotImplementedError>();
+                let repeated_conflicts = error.is::<RepeatedConflicts>();
+                let pending_push_limit = error.is::<PendingPushLimitReached>();
+                let update_required = error.is::<UpdateRequired>();
+                let migration_required = error.is::<MigrationRequired>();
+                if repeated_conflicts {
+                    self.pause(PauseReason::RepeatedConflicts, cx);
+                }
+                if pending_push_limit {
+                    self.pause(PauseReason::PendingPushLimit, cx);
+                }
+                if update_required {
+                    self.pending_decision = None;
+                    if !self.update_required_notified {
+                        cx.emit(SettingsSyncEvent::UpdateRequired);
+                    }
+                }
+                if migration_required && !self.migration_required_notified {
+                    cx.emit(SettingsSyncEvent::MigrationRequired);
+                }
+                self.update_required_notified = update_required;
+                self.migration_required_notified = migration_required;
                 let reported_elsewhere = self.cloud_unavailable
-                    || error.downcast_ref::<InvalidLocalDocument>().is_some()
-                    || error.downcast_ref::<MigrationRequired>().is_some()
-                    || error.downcast_ref::<UpdateRequired>().is_some()
+                    || repeated_conflicts
+                    || pending_push_limit
+                    || update_required
+                    || migration_required
+                    || error.is::<InvalidLocalDocument>()
                     || error.downcast_ref::<ClientApiError>().is_some_and(|error| {
                         matches!(error, ClientApiError::ConnectionFailed { .. })
                     });
                 if !self.failure_notified && !reported_elsewhere {
                     self.failure_notified = true;
-                    cx.emit(SettingsSyncEvent::SyncFailed(message));
+                    cx.emit(SettingsSyncEvent::SyncFailed);
                 }
             }
         }
         cx.notify();
     }
 
-    fn handle_flag_inputs_changed(&mut self, cx: &mut Context<Self>) {
-        let flag_enabled = cx.has_flag::<SettingsSyncFeatureFlag>();
-        if flag_enabled && !self.flag_enabled {
-            self.schedule_sync(cx);
+    fn see_text(&mut self, text: &str) -> bool {
+        let is_new = self.last_seen_text.as_deref() != Some(text);
+        if is_new {
+            self.last_seen_text = Some(text.to_owned());
+            self.failure_notified = false;
         }
-        self.flag_enabled = flag_enabled;
+        is_new
+    }
+
+    fn clear_group_runtime_state(&mut self, account_id: Option<u32>) {
+        if let Some(account_id) = account_id {
+            self.status.last_synced.remove(&account_id);
+        }
+        self.pause_reason = None;
+        self.pending_decision = None;
+        self.approved_first_sync = None;
+        self.recent_conflicts = None;
+        self.unannounced_conflict_paths.clear();
+        self.clear_failure();
+    }
+
+    fn clear_failure(&mut self) {
+        self.status.last_error = None;
+        self.cloud_unavailable = false;
+        self.failure_notified = false;
+        self.update_required_notified = false;
+        self.migration_required_notified = false;
+        if self.pause_reason == Some(PauseReason::RepeatedConflicts)
+            || self.pause_reason == Some(PauseReason::PendingPushLimit)
+        {
+            self.pause_reason = None;
+        }
     }
 
     async fn ensure_strategy(
@@ -1004,77 +1354,80 @@ impl SettingsSyncEngine {
     async fn write_local_target(
         engine: &WeakEntity<Self>,
         cx: &mut AsyncApp,
-        still_valid: impl 'static + FnOnce(&Self, &App) -> bool,
-        build_target: impl FnOnce(&dyn SyncStrategy, &PathMap, &ExclusionSet) -> Result<PathMap>,
+        generation: u64,
+        account_id: u32,
+        group_id: String,
+        build_target: impl 'static
+        + Send
+        + FnOnce(&dyn SyncStrategy, &PathMap, &ExclusionSet) -> Result<PathMap>,
     ) -> Result<()> {
         let strategy = Self::ensure_strategy(engine, cx).await?;
         let (fs, document_path) = engine.read_with(cx, |engine, _| {
             (engine.fs.clone(), engine.document.file_path.clone())
         })?;
-        let document_path = resolve_document_path(fs.as_ref(), &document_path).await;
         let text = fs
             .load(&document_path)
             .await
             .context("loading the settings file")?;
-        let local_doc = parse_local_document(&text)?;
-        let local_full = strategy.flatten(&local_doc);
-        let exclusions = exclusions_for(strategy.as_ref(), [&local_doc]);
-        let target = build_target(strategy.as_ref(), &local_full, &exclusions)?;
-        let new_text = strategy.apply(&text, &local_full, &target)?;
+        let (text, new_text) = cx
+            .background_spawn(async move {
+                let local_doc = parse_local_document(&text)?;
+                if let Some(problem) = invalid_exclusion_list(&local_doc)
+                    .or_else(|| strategy.partial_exclusion(&local_doc))
+                {
+                    anyhow::bail!("{problem}, not changing the settings until it is fixed");
+                }
+                let local_full = strategy.flatten(&local_doc);
+                let mut exclusions = strategy.built_in_exclusions();
+                exclusions.extend_from_doc(&local_doc);
+                let target = build_target(strategy.as_ref(), &local_full, &exclusions)?;
+                let new_text = strategy.apply(&text, &local_full, &target)?;
+                anyhow::Ok((text, new_text))
+            })
+            .await?;
         if new_text != text {
-            anyhow::ensure!(
-                Self::write_document_if_unchanged(
-                    engine,
-                    cx,
-                    document_path,
-                    text,
-                    new_text,
-                    still_valid
-                )
-                .await?,
-                "the settings file or the sync group changed while writing synced settings, try again"
-            );
+            let expected_group_id = group_id.clone();
+            let request = LocalApplyRequest {
+                document_path,
+                expected_settings_text: text,
+                new_settings_text: new_text,
+                account_id,
+                group_id: expected_group_id,
+                commit: None,
+            };
+            match Self::apply_local_document(engine, cx, request, move |engine, _| {
+                engine.fence_holds(generation) && engine.in_group(account_id, &group_id)
+            })
+            .await?
+            {
+                LocalApplyOutcome::Committed => {}
+                LocalApplyOutcome::Failed(error) => return Err(error),
+                _ => anyhow::bail!(
+                    "the settings file or the sync group changed while writing synced settings, try again"
+                ),
+            }
         }
-        engine.update(cx, |engine, cx| engine.sync_now(cx))?;
-        Ok(())
+        engine.update(cx, |engine, _| engine.sync_now())
     }
 
-    async fn write_document_if_unchanged(
+    async fn apply_local_document(
         engine: &WeakEntity<Self>,
         cx: &mut AsyncApp,
-        document_path: PathBuf,
-        expected_text: String,
-        new_text: String,
-        still_valid: impl 'static + FnOnce(&Self, &App) -> bool,
-    ) -> Result<bool> {
-        let (fs, state_file_path) = engine.read_with(cx, |engine, _| {
-            (engine.fs.clone(), engine.state_file_path.clone())
-        })?;
-        write_pre_apply_backup(fs.as_ref(), &state_file_path, &expected_text).await;
+        request: LocalApplyRequest,
+        still_valid: impl 'static + Fn(&Self, &App) -> bool,
+    ) -> Result<LocalApplyOutcome> {
         let (result_tx, result_rx) = oneshot::channel();
         let engine = engine.clone();
         cx.update(|cx| {
             cx.global::<SettingsStore>()
                 .enqueue_settings_file_job(move |mut cx| {
                     async move {
-                        let result = async {
-                            if !engine.read_with(&cx, |engine, cx| still_valid(engine, cx))? {
-                                return Ok(false);
-                            }
-                            let previous_self_write = engine.update(&mut cx, |engine, _| {
-                                engine.last_self_write.replace(new_text.clone())
-                            })?;
-                            let written = fs
-                                .atomic_write_if_unchanged(document_path, expected_text, new_text)
-                                .await
-                                .context("writing the settings file");
-                            if !matches!(written, Ok(true)) {
-                                engine.update(&mut cx, |engine, _| {
-                                    engine.last_self_write = previous_self_write;
-                                })?;
-                            }
-                            written
-                        }
+                        let result = Self::apply_local_document_inner(
+                            &engine,
+                            &mut cx,
+                            request,
+                            still_valid,
+                        )
                         .await;
                         result_tx.send(result).ok();
                         Ok(())
@@ -1087,39 +1440,420 @@ impl SettingsSyncEngine {
             .context("the settings file write was dropped")?
     }
 
-    fn in_group(&self, account_id: u64, group_id: &str) -> bool {
+    async fn apply_local_document_inner(
+        engine: &WeakEntity<Self>,
+        cx: &mut AsyncApp,
+        request: LocalApplyRequest,
+        still_valid: impl Fn(&Self, &App) -> bool,
+    ) -> Result<LocalApplyOutcome> {
+        let LocalApplyRequest {
+            document_path,
+            expected_settings_text,
+            new_settings_text,
+            account_id,
+            group_id,
+            commit,
+        } = request;
+        if !engine.read_with(cx, |engine, cx| still_valid(engine, cx))? {
+            return Ok(LocalApplyOutcome::Aborted { rolled_back: None });
+        }
+        let (fs, state_file_path, state_write_lock) = engine.read_with(cx, |engine, _| {
+            (
+                engine.fs.clone(),
+                engine.state_file_path.clone(),
+                engine.state_write_lock.clone(),
+            )
+        })?;
+        let mut _state_write_guard =
+            Some(lock_state_write(fs.as_ref(), &state_file_path, &state_write_lock, cx).await?);
+        if !engine.read_with(cx, |engine, cx| still_valid(engine, cx))? {
+            return Ok(LocalApplyOutcome::Aborted { rolled_back: None });
+        }
+        let (persisted_state, persisted_text) =
+            match load_state_file(fs.as_ref(), &state_file_path).await? {
+                LoadedStateFile::Present { state, text } => (state, text),
+                LoadedStateFile::Missing | LoadedStateFile::Corrupt { .. } => {
+                    return Ok(LocalApplyOutcome::Aborted { rolled_back: None });
+                }
+                LoadedStateFile::UpdateRequired => {
+                    return Err(anyhow::Error::new(UpdateRequired));
+                }
+            };
+        let expected_state_matches = commit.as_ref().is_none_or(|commit| {
+            commit.expected_state_text.as_deref() == Some(persisted_text.as_str())
+        });
+        if persisted_state.user_id != Some(account_id)
+            || !persisted_state.consented
+            || persisted_state.group_id.as_deref() != Some(group_id.as_str())
+            || persisted_state.pending_apply.is_some()
+            || !expected_state_matches
+            || !file_matches(fs.as_ref(), &document_path, &expected_settings_text).await
+        {
+            return Ok(LocalApplyOutcome::Aborted { rolled_back: None });
+        }
+        write_pre_apply_backup(fs.as_ref(), &state_file_path, &expected_settings_text).await;
+
+        let Some(commit) = commit else {
+            if !engine.read_with(cx, |engine, cx| still_valid(engine, cx))? {
+                return Ok(LocalApplyOutcome::Aborted { rolled_back: None });
+            }
+            if let Err(error) =
+                write_document_file_locked(fs.as_ref(), &document_path, new_settings_text.clone())
+                    .await
+            {
+                return Ok(LocalApplyOutcome::Failed(
+                    error.context("writing the settings file"),
+                ));
+            }
+            engine.update(cx, |engine, cx| {
+                engine.last_seen_text = Some(new_settings_text);
+                if still_valid(engine, cx) {
+                    if engine.pause_reason != Some(PauseReason::PendingPushLimit) {
+                        engine.pause_reason = None;
+                    }
+                    engine.failure_notified = false;
+                    cx.notify();
+                }
+            })?;
+            return Ok(LocalApplyOutcome::Committed);
+        };
+
+        if !engine.read_with(cx, |engine, cx| still_valid(engine, cx))? {
+            return Ok(LocalApplyOutcome::Aborted { rolled_back: None });
+        }
+        let mut staged_state = commit.staged_base_state;
+        staged_state.format_version = SYNC_STATE_FORMAT_VERSION;
+        staged_state.pending_apply = Some(PendingApply {
+            group_id,
+            expected_settings_hash: sha256_hex(&expected_settings_text),
+            target_settings_hash: sha256_hex(&new_settings_text),
+            next_base: commit.next_base.clone(),
+        });
+        let _staged_state_text =
+            match write_state_file_locked(fs.as_ref(), &state_file_path, &staged_state).await {
+                Ok(staged_text) => staged_text,
+                Err(error) => {
+                    return Ok(LocalApplyOutcome::Failed(
+                        error.context("persisting sync state"),
+                    ));
+                }
+            };
+        #[cfg(test)]
+        if let Some(hook) = engine
+            .update(cx, |engine, _| engine.after_pending_apply_stage_hook.take())
+            .ok()
+            .flatten()
+        {
+            hook().await;
+        }
+        let still_valid_after_stage = engine.update(cx, |engine, cx| {
+            if still_valid(engine, cx) {
+                engine.state = Some(staged_state.clone());
+                true
+            } else {
+                false
+            }
+        })?;
+        if !still_valid_after_stage {
+            let rolled_back = rollback_pending_apply_locked(
+                engine,
+                cx,
+                fs.as_ref(),
+                &state_file_path,
+                &still_valid,
+                persisted_state,
+                "sync state changed before writing settings",
+            )
+            .await;
+            return Ok(LocalApplyOutcome::Aborted { rolled_back });
+        }
+
+        #[cfg(test)]
+        if let Some(hook) = engine
+            .update(cx, |engine, _| engine.before_apply_write_hook.take())
+            .ok()
+            .flatten()
+        {
+            _state_write_guard.take();
+            hook().await;
+            _state_write_guard =
+                Some(lock_state_write(fs.as_ref(), &state_file_path, &state_write_lock, cx).await?);
+            let valid = engine.read_with(cx, |engine, cx| still_valid(engine, cx))?;
+            let state_matches = read_state_text(fs.as_ref(), &state_file_path)
+                .await
+                .is_ok_and(|text| text.as_deref() == Some(_staged_state_text.as_str()));
+            let settings_matches =
+                file_matches(fs.as_ref(), &document_path, &expected_settings_text).await;
+            if !valid || !state_matches || !settings_matches {
+                let rolled_back = if state_matches {
+                    rollback_pending_apply_locked(
+                        engine,
+                        cx,
+                        fs.as_ref(),
+                        &state_file_path,
+                        &still_valid,
+                        if valid { staged_state } else { persisted_state },
+                        "settings or sync state changed",
+                    )
+                    .await
+                } else {
+                    None
+                };
+                return Ok(LocalApplyOutcome::Aborted { rolled_back });
+            }
+        }
+
+        if let Err(write_error) =
+            write_document_file_locked(fs.as_ref(), &document_path, new_settings_text.clone()).await
+        {
+            if file_matches(fs.as_ref(), &document_path, &expected_settings_text).await {
+                rollback_pending_apply_locked(
+                    engine,
+                    cx,
+                    fs.as_ref(),
+                    &state_file_path,
+                    &still_valid,
+                    staged_state,
+                    "settings write failed",
+                )
+                .await;
+            }
+            return Ok(LocalApplyOutcome::Failed(
+                write_error.context("writing the settings file"),
+            ));
+        }
+
+        engine
+            .update(cx, |engine, _| {
+                engine.last_seen_text = Some(new_settings_text);
+            })
+            .ok();
+        if !engine.read_with(cx, |engine, cx| still_valid(engine, cx))? {
+            return Ok(LocalApplyOutcome::StateChangedAfterWrite);
+        }
+
+        staged_state.base = Some(commit.next_base);
+        staged_state.pending_apply = None;
+        staged_state.force_first_sync = false;
+        match write_state_file_locked(fs.as_ref(), &state_file_path, &staged_state).await {
+            Ok(_) => {
+                engine
+                    .update(cx, |engine, cx| {
+                        if still_valid(engine, cx) {
+                            engine.state = Some(staged_state);
+                        }
+                    })
+                    .ok();
+                Ok(LocalApplyOutcome::Committed)
+            }
+            Err(error) => Ok(LocalApplyOutcome::CommitFailed(
+                error.context("persisting sync state"),
+            )),
+        }
+    }
+
+    async fn reconcile_pending_apply(
+        cycle_state: &mut CycleState<'_>,
+        state: &mut SyncState,
+        document_path: &Path,
+        cx: &mut AsyncApp,
+    ) -> Result<CycleEnd> {
+        let Some(pending) = state.pending_apply.clone() else {
+            return Ok(CycleEnd::Completed);
+        };
+        let same_group = state.group_id.as_deref() == Some(pending.group_id.as_str());
+        let mut _state_write_guard = Some(cycle_state.lock(cx).await?);
+        let initial_settings = if same_group {
+            Some(load_optional_text(cycle_state.fs, document_path).await?)
+        } else {
+            None
+        };
+        #[cfg(test)]
+        if let Some(hook) = cycle_state
+            .engine
+            .update(cx, |engine, _| {
+                engine.before_reconcile_pending_apply_persist_hook.take()
+            })
+            .ok()
+            .flatten()
+        {
+            _state_write_guard.take();
+            hook().await;
+            _state_write_guard = Some(cycle_state.lock(cx).await?);
+            if let Some(expected_settings) = &initial_settings {
+                let current_settings = load_optional_text(cycle_state.fs, document_path).await?;
+                if &current_settings != expected_settings {
+                    log::info!(
+                        "settings sync: settings file changed while reconciling pending apply, rescheduling"
+                    );
+                    if cycle_state.may_proceed(cx)? {
+                        cycle_state.reschedule(cx)?;
+                    }
+                    return Ok(CycleEnd::Abandoned);
+                }
+            }
+        }
+        if !cycle_state.may_proceed(cx)? {
+            return Ok(CycleEnd::Abandoned);
+        }
+        if !cycle_state.state_unchanged_or_reschedule(cx).await? {
+            return Ok(CycleEnd::Abandoned);
+        }
+        state.pending_apply = None;
+        if let Some(settings_text) = initial_settings {
+            let current_hash = sha256_hex(&settings_text);
+            if current_hash == pending.target_settings_hash {
+                log::info!(
+                    "settings sync: recovered an applied settings change after interruption"
+                );
+                state.base = Some(pending.next_base);
+                state.force_first_sync = false;
+                state.retain_active_pending_pushes();
+            } else if current_hash == pending.expected_settings_hash {
+                log::info!("settings sync: discarding an unapplied pending settings change");
+            } else {
+                log::warn!(
+                    "settings sync: settings file diverged after an interrupted apply, asking before merging"
+                );
+                state.base = None;
+                state.pending_pushes.clear();
+            }
+        } else {
+            log::warn!("settings sync: discarding pending apply for another sync group");
+        }
+        let written_text =
+            write_state_file_locked(cycle_state.fs, cycle_state.state_file_path, state)
+                .await
+                .context("persisting sync state")?;
+        cycle_state.finish_write(cx, state.clone(), Some(written_text))?;
+        Ok(CycleEnd::Completed)
+    }
+
+    fn in_group(&self, account_id: u32, group_id: &str) -> bool {
         self.server.account_id() == Some(account_id)
             && self.state.as_ref().is_some_and(|state| {
                 state.user_id == Some(account_id) && state.group_id.as_deref() == Some(group_id)
             })
     }
 
-    async fn run_sync(engine: &WeakEntity<Self>, cx: &mut AsyncApp) -> Result<()> {
-        let (fs, server, state_file_path, enabled, paused, flag_enabled) =
-            engine.read_with(cx, |engine, cx| {
-                (
-                    engine.fs.clone(),
-                    engine.server.clone(),
-                    engine.state_file_path.clone(),
-                    sync_enabled(cx),
-                    engine.paused,
-                    cx.has_flag::<SettingsSyncFeatureFlag>(),
-                )
-            })?;
-        let (document_kind, document_path, generation, fence_holds) =
-            engine.read_with(cx, |engine, _| {
-                (
-                    engine.document.kind,
-                    engine.document.file_path.clone(),
-                    engine.state_generation,
-                    engine.fence_holds(engine.state_generation),
-                )
-            })?;
-        if !fence_holds {
-            return Ok(());
+    async fn run_sync_loop(
+        engine: WeakEntity<Self>,
+        mut sync_rx: mpsc::UnboundedReceiver<SyncTrigger>,
+        cx: &mut AsyncApp,
+    ) {
+        let mut retry_delay = None;
+        loop {
+            let Some(mut triggers) =
+                Self::next_sync_triggers(&engine, &mut sync_rx, retry_delay, cx).await
+            else {
+                return;
+            };
+            if !triggers.contains(&SyncTrigger::Immediate) {
+                cx.background_executor().timer(SYNC_DEBOUNCE).await;
+                while let Ok(trigger) = sync_rx.try_recv() {
+                    triggers.push(trigger);
+                }
+            }
+            let Ok(already_synced) = engine.read_with(cx, |engine, _| {
+                triggers
+                    .iter()
+                    .all(|trigger| engine.already_synced(trigger))
+            }) else {
+                return;
+            };
+            if already_synced {
+                continue;
+            }
+            let result = Self::run_sync(&engine, cx).await;
+            retry_delay = match &result {
+                Err(error) if is_transient_failure(error) => Some(
+                    retry_delay.map_or(SYNC_RETRY_INITIAL_DELAY, |previous: Duration| {
+                        (previous * 2).min(SYNC_RETRY_MAX_DELAY)
+                    }),
+                ),
+                _ => None,
+            };
+            if let Err(error) = &result {
+                log::error!("settings sync: sync cycle failed: {error:#}");
+            }
+            if engine
+                .update(cx, |engine, cx| engine.record_cycle_result(result, cx))
+                .is_err()
+            {
+                return;
+            }
         }
-        // TODO kb cloud: remove the feature flag gate at GA; until then
-        // enabled-but-flag-off is a warn-once no-op.
+    }
+
+    async fn next_sync_triggers(
+        engine: &WeakEntity<Self>,
+        sync_rx: &mut mpsc::UnboundedReceiver<SyncTrigger>,
+        retry_delay: Option<Duration>,
+        cx: &AsyncApp,
+    ) -> Option<Vec<SyncTrigger>> {
+        let mut retry_timer = retry_delay.map(|delay| cx.background_executor().timer(delay).fuse());
+        loop {
+            let trigger = if let Some(mut timer) = retry_timer.as_mut() {
+                futures::select_biased! {
+                    trigger = sync_rx.next() => trigger,
+                    _ = timer => Some(SyncTrigger::Immediate),
+                }
+            } else {
+                let poll_interval = engine
+                    .read_with(cx, |engine, _| {
+                        let can_poll = engine.syncing_account.is_some()
+                            && engine.pause_reason.is_none()
+                            && engine.pending_decision.is_none()
+                            && !engine.cloud_unavailable
+                            && !engine.update_required_notified
+                            && !engine.migration_required_notified
+                            && engine.status.last_error.is_none();
+                        can_poll.then_some(if engine.websocket_connected {
+                            WS_CONNECTED_RECONCILE_INTERVAL
+                        } else {
+                            WS_DISCONNECTED_POLL_INTERVAL
+                        })
+                    })
+                    .ok()?;
+                if let Some(poll_interval) = poll_interval {
+                    let mut poll_timer = cx.background_executor().timer(poll_interval).fuse();
+                    futures::select_biased! {
+                        trigger = sync_rx.next() => trigger,
+                        _ = poll_timer => Some(SyncTrigger::Immediate),
+                    }
+                } else {
+                    sync_rx.next().await
+                }
+            }?;
+            let mut triggers = Vec::from([trigger]);
+            while let Ok(trigger) = sync_rx.try_recv() {
+                triggers.push(trigger);
+            }
+            if triggers
+                .iter()
+                .all(|trigger| *trigger == SyncTrigger::PollScheduleChanged)
+            {
+                continue;
+            }
+            return Some(triggers);
+        }
+    }
+
+    async fn run_sync(engine: &WeakEntity<Self>, cx: &mut AsyncApp) -> Result<CycleEnd> {
+        let (generation, enabled, paused, flag_enabled, account_id) =
+            engine.read_with(cx, |engine, cx| {
+                let generation = engine.state_generation;
+                (
+                    engine.fence_holds(generation).then_some(generation),
+                    sync_enabled(cx),
+                    engine.paused(),
+                    cx.has_flag::<SettingsSyncFeatureFlag>(),
+                    syncing_account(engine.server.as_ref(), cx),
+                )
+            })?;
+        let Some(generation) = generation else {
+            return Ok(CycleEnd::Abandoned);
+        };
         if !flag_enabled {
             if enabled {
                 engine.update(cx, |engine, _| {
@@ -1132,257 +1866,322 @@ impl SettingsSyncEngine {
                     }
                 })?;
             }
-            return Ok(());
+            return Ok(CycleEnd::Completed);
         }
-        if !enabled || paused || !server.is_ready() {
-            return Ok(());
+        if paused {
+            return Ok(CycleEnd::Abandoned);
         }
-        let Some(account_id) = server.account_id() else {
-            return Ok(());
+        let Some(account_id) = account_id else {
+            return Ok(CycleEnd::Completed);
         };
+        match Self::run_cycle(engine, cx, generation, account_id).await {
+            Err(error)
+                if !engine.read_with(cx, |engine, cx| {
+                    engine.cycle_may_proceed(generation, account_id, cx)
+                })? =>
+            {
+                log::info!("settings sync: a cycle that may no longer proceed failed: {error:#}");
+                Ok(CycleEnd::Abandoned)
+            }
+            result => result,
+        }
+    }
 
+    async fn run_cycle(
+        engine: &WeakEntity<Self>,
+        cx: &mut AsyncApp,
+        generation: u64,
+        account_id: u32,
+    ) -> Result<CycleEnd> {
+        let (fs, server, state_file_path, state_write_lock, document_kind, document_path) = engine
+            .read_with(cx, |engine, _| {
+                (
+                    engine.fs.clone(),
+                    engine.server.clone(),
+                    engine.state_file_path.clone(),
+                    engine.state_write_lock.clone(),
+                    engine.document.kind,
+                    engine.document.file_path.clone(),
+                )
+            })?;
         let strategy = Self::ensure_strategy(engine, cx).await?;
         let schema_epoch = strategy.schema_epoch();
 
-        let loaded_state = load_state_file(fs.as_ref(), &state_file_path).await;
-        let memory_state = engine.read_with(cx, |engine, _| engine.state.clone())?;
-        let mut state = current_state(memory_state, loaded_state.state);
-        let state_before_sync = StateSnapshot {
-            state: state.clone(),
-            text: loaded_state.text,
+        let (stored_state, text_before_sync, state_file_was_corrupt) =
+            match load_state_file(fs.as_ref(), &state_file_path).await? {
+                LoadedStateFile::Present { state, text } => (state, Some(text), false),
+                LoadedStateFile::Missing => (SyncState::default(), Some(String::new()), false),
+                LoadedStateFile::Corrupt { text } => (SyncState::default(), text, true),
+                LoadedStateFile::UpdateRequired => return Err(anyhow::Error::new(UpdateRequired)),
+            };
+        let mut state = stored_state.clone();
+        let mut cycle_state = CycleState {
+            engine,
+            fs: fs.as_ref(),
+            state_file_path: &state_file_path,
+            state_write_lock: &state_write_lock,
+            state_before_sync: stored_state,
+            text_before_sync,
+            generation,
+            account_id,
         };
+        if state_file_was_corrupt && cycle_state.may_proceed(cx)? {
+            engine.update(cx, |engine, _| {
+                if engine.state_generation == generation {
+                    engine.state = None;
+                }
+            })?;
+        }
         if state.user_id != Some(account_id) {
             if state.user_id.is_some() {
                 log::info!("settings sync: signed into another account, starting over");
             }
-            state = SyncState {
-                user_id: Some(account_id),
-                ..SyncState::default()
-            };
+            state = SyncState::for_account(account_id);
         }
         state.format_version = SYNC_STATE_FORMAT_VERSION;
 
         if !state.consented {
-            set_pending_decision(engine, Some(PendingDecision::Consent), cx)?;
-            return store_state(
-                engine,
-                cx,
-                fs.as_ref(),
-                &state_file_path,
-                state,
-                &state_before_sync,
-                generation,
-            )
-            .await;
+            return cycle_state
+                .ask(cx, PendingDecision::Consent { account_id }, state)
+                .await;
         }
+        ensure_supported_base_epoch(&state, schema_epoch)?;
+        if state.pending_apply.is_some()
+            && Self::reconcile_pending_apply(&mut cycle_state, &mut state, &document_path, cx)
+                .await?
+                == CycleEnd::Abandoned
+        {
+            return Ok(CycleEnd::Abandoned);
+        }
+        ensure_supported_base_epoch(&state, schema_epoch)?;
 
-        let document_path = resolve_document_path(fs.as_ref(), &document_path).await;
-        let local_text = match fs.load(&document_path).await {
-            Ok(text) => text,
-            Err(error)
-                if state.base.is_none()
-                    && error
-                        .downcast_ref::<io::Error>()
-                        .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
-            {
-                String::new()
+        let local_text = fs.load(&document_path).await;
+        engine.update(cx, |engine, _| match &local_text {
+            Ok(local_text) => {
+                engine.see_text(local_text);
             }
-            Err(error) => return Err(error).context("reading the settings file"),
-        };
+            Err(_) => engine.last_seen_text = None,
+        })?;
+        let local_text = local_text.context("reading the settings file")?;
         let local_doc = parse_local_document(&local_text).context(InvalidLocalDocument)?;
-        let migration = if local_text.trim().is_empty() {
-            None
-        } else {
-            strategy
-                .migrate(&local_text)
-                .context("checking the settings file for deprecated settings")?
-        };
-        if migration.is_some() {
-            engine.update(cx, |engine, cx| {
-                if !engine.migration_required_notified {
-                    engine.migration_required_notified = true;
-                    cx.emit(SettingsSyncEvent::MigrationRequired);
-                }
-            })?;
+        let enabled_in_file = local_doc
+            .get(SETTINGS_SYNC_KEY)
+            .and_then(|settings_sync| settings_sync.get(SETTINGS_SYNC_ENABLED_KEY))
+            == Some(&Value::Bool(true));
+        if !enabled_in_file {
+            return Ok(CycleEnd::Abandoned);
+        }
+        let migration_required = cx
+            .background_spawn({
+                let strategy = strategy.clone();
+                let local_text = local_text.clone();
+                async move { strategy.migrate(&local_text) }
+            })
+            .await
+            .context("checking the settings file for deprecated settings")?
+            .is_some();
+        if migration_required {
             return Err(anyhow::Error::new(MigrationRequired));
         }
-        let local_full = strategy.flatten(&local_doc);
+        if let Some(problem) =
+            invalid_exclusion_list(&local_doc).or_else(|| strategy.partial_exclusion(&local_doc))
+        {
+            anyhow::bail!("{problem}, not syncing until it is fixed");
+        }
+        let local_full = Arc::new(strategy.flatten(&local_doc));
 
-        let mut fetched = match server.fetch(account_id, document_kind).await {
-            Ok(fetched) => fetched,
-            Err(_) if server.account_id() != Some(account_id) => return Ok(()),
-            Err(error) => return Err(error).context("fetching synced settings"),
-        };
-
-        let mut observed_remote = false;
         let mut attempts = 0;
         let outcome = loop {
-            if server.account_id() != Some(account_id) {
-                return Ok(());
-            }
-            let FetchResult {
+            state.retain_active_pending_pushes();
+            let check_version = state
+                .pending_pushes
+                .iter()
+                .map(|pending| pending.expected_version)
+                .min();
+            let GetSyncedSettingsResponse {
                 group_id,
-                document: remote,
-            } = fetched;
-            let Some(group_id) = group_id else {
-                if state.base.is_some() {
-                    log::warn!(
-                        "settings sync: this device is no longer in a sync group, asking before syncing again"
-                    );
-                    state.base = None;
-                    state.consented = false;
-                    set_pending_decision(engine, Some(PendingDecision::Consent), cx)?;
-                    return store_state(
-                        engine,
-                        cx,
-                        fs.as_ref(),
-                        &state_file_path,
-                        state,
-                        &state_before_sync,
-                        generation,
-                    )
-                    .await;
-                }
-                let hosts = match server.list_hosts(account_id).await {
-                    Ok(hosts) => hosts,
-                    Err(_) if server.account_id() != Some(account_id) => return Ok(()),
-                    Err(error) => return Err(error).context("listing settings sync hosts"),
-                };
-                if server.account_id() != Some(account_id) {
-                    return Ok(());
-                }
-                state.group_id = None;
-                state.base = None;
-                set_pending_decision(
-                    engine,
-                    Some(PendingDecision::JoinGroup { account_id, hosts }),
-                    cx,
-                )?;
-                return store_state(
-                    engine,
-                    cx,
-                    fs.as_ref(),
-                    &state_file_path,
-                    state,
-                    &state_before_sync,
-                    generation,
-                )
-                .await;
-            };
-            let moved_unexpectedly = state
-                .group_id
-                .as_ref()
-                .is_some_and(|known_group_id| *known_group_id != group_id);
-            if state.group_id.as_deref() != Some(group_id.as_str()) {
-                if moved_unexpectedly {
-                    log::warn!(
-                        "settings sync: this device was moved to another sync group or its group was erased"
-                    );
-                }
-                state.base = None;
-                state.group_id = Some(group_id.clone());
+                device_id,
+                synced_settings: remote,
+                checked_version,
+            } = server
+                .fetch(account_id, document_kind, check_version)
+                .await
+                .context("fetching synced settings")?;
+            let device_id = device_id.filter(|device_id| !device_id.is_empty());
+            if !cycle_state.may_proceed(cx)? {
+                return Ok(CycleEnd::Abandoned);
             }
-            let remote = remote
-                .map(|remote| migrate_remote(strategy.as_ref(), remote))
-                .transpose()?;
-
-            let erased = moved_unexpectedly
-                || match (&remote, &state.base) {
-                    (None, Some(_)) => true,
-                    (None, None) => observed_remote,
-                    (Some(remote), Some(base)) => remote.document_id != base.document_id,
-                    (Some(_), None) => false,
-                };
-            if erased {
-                log::warn!(
-                    "settings sync: the synced settings were erased from the cloud, asking before uploading again"
-                );
-                state.base = None;
-                state.consented = false;
-                set_pending_decision(engine, Some(PendingDecision::Consent), cx)?;
-                return store_state(
-                    engine,
-                    cx,
-                    fs.as_ref(),
-                    &state_file_path,
-                    state,
-                    &state_before_sync,
-                    generation,
-                )
-                .await;
-            }
-            observed_remote |= remote.is_some();
-
-            if remote
-                .as_ref()
-                .is_some_and(|remote| remote.schema_epoch > schema_epoch)
+            state.retain_active_pending_pushes_for(group_id.as_deref());
+            if let Some(checked_expected_version) = check_version
+                && state
+                    .pending_pushes
+                    .iter()
+                    .any(|pending| pending.expected_version == checked_expected_version)
             {
-                set_pending_decision(engine, None, cx)?;
-                engine.update(cx, |engine, cx| {
-                    engine.status.last_error = Some(UpdateRequired.to_string());
-                    if !engine.update_required_notified {
-                        engine.update_required_notified = true;
-                        cx.emit(SettingsSyncEvent::UpdateRequired);
+                let resolved = match checked_version {
+                    Some(CheckedVersionStatus::NotReached) => false,
+                    Some(CheckedVersionStatus::Found { operation_id }) => {
+                        if let Some(matched) = operation_id.as_deref().and_then(|operation_id| {
+                            state.pending_pushes.iter().find(|pending| {
+                                pending.expected_version == checked_expected_version
+                                    && pending.operation_id == operation_id
+                            })
+                        }) {
+                            log::info!("settings sync: the cloud holds a push that got no answer");
+                            state.base = Some(matched.base.clone());
+                            state.force_first_sync = false;
+                            state.require_server_bump = false;
+                        }
+                        state
+                            .pending_pushes
+                            .retain(|pending| pending.expected_version > checked_expected_version);
+                        true
                     }
+                    Some(CheckedVersionStatus::Pruned) | None => {
+                        log::warn!(
+                            "settings sync: could not verify whether a prior push committed, asking before merging"
+                        );
+                        state.base = None;
+                        state.pending_pushes.retain(|pending| {
+                            pending.expected_version > checked_expected_version
+                                && pending.base.server_version == pending.expected_version
+                        });
+                        true
+                    }
+                };
+                if resolved {
+                    if cycle_state.store(cx, state.clone()).await? == CycleEnd::Abandoned {
+                        return Ok(CycleEnd::Abandoned);
+                    }
+                    if !state.pending_pushes.is_empty() {
+                        continue;
+                    }
+                }
+            }
+            let group_changed =
+                state.group_id.is_some() && group_id.is_some() && state.group_id != group_id;
+            let device_changed =
+                state.device_id.is_some() && device_id.is_some() && state.device_id != device_id;
+            let cloud_copy_lost = group_changed
+                || device_changed
+                || (state.base.is_some() && (group_id.is_none() || remote.is_none()));
+            state.group_id.clone_from(&group_id);
+            if group_id.is_none() || group_changed || device_id.is_some() {
+                state.device_id.clone_from(&device_id);
+            }
+            if cloud_copy_lost {
+                log::warn!(
+                    "settings sync: this device left its sync group or the cloud copy was erased, asking before syncing again"
+                );
+                state.clear_sync_progress();
+                state.consented = false;
+                if cycle_state.store(cx, state).await? == CycleEnd::Abandoned
+                    || !cycle_state.may_proceed(cx)?
+                {
+                    return Ok(CycleEnd::Abandoned);
+                }
+                engine.update(cx, |engine, cx| {
+                    engine.clear_group_runtime_state(Some(account_id));
+                    cx.notify();
                 })?;
-                store_state(
-                    engine,
-                    cx,
-                    fs.as_ref(),
-                    &state_file_path,
-                    state,
-                    &state_before_sync,
-                    generation,
-                )
-                .await?;
-                return Err(anyhow::Error::new(UpdateRequired));
+                set_pending_decision(engine, Some(PendingDecision::Consent { account_id }), cx)?;
+                return Ok(CycleEnd::Completed);
+            }
+            let Some(group_id) = group_id else {
+                let hosts = server
+                    .list_hosts(account_id)
+                    .await
+                    .context("listing settings sync devices")?;
+                return cycle_state
+                    .ask(cx, PendingDecision::JoinGroup { account_id, hosts }, state)
+                    .await;
+            };
+            if let Some(remote) = &remote {
+                if remote.schema_epoch > schema_epoch {
+                    cycle_state.store(cx, state).await?;
+                    return Err(anyhow::Error::new(UpdateRequired));
+                }
+                validate_remote_doc(&remote.doc, None)?;
+            }
+            let remote_migrated = remote
+                .as_ref()
+                .is_some_and(|remote| remote.schema_epoch < schema_epoch);
+            let needs_base_migration = state
+                .base
+                .as_ref()
+                .is_some_and(|base| base.schema_epoch < schema_epoch);
+            let (remote, remote_had_excluded) = match remote {
+                Some(remote) if remote_migrated => {
+                    let mut pre_migration_exclusions = strategy.built_in_exclusions();
+                    if let Some(exclusion_list) = merged_exclusion_list_from_docs(
+                        state.base.as_ref().map(|base| &base.doc),
+                        &local_doc,
+                        Some(&remote.doc),
+                    ) {
+                        pre_migration_exclusions.extend_from_list(&exclusion_list);
+                    }
+                    let (remote, had_excluded) =
+                        migrate_remote(&strategy, remote, &pre_migration_exclusions, cx).await?;
+                    (Some(remote), had_excluded)
+                }
+                remote => (remote, false),
+            };
+            if let Some(remote) = &remote {
+                validate_remote_doc(&remote.doc, Some(strategy.as_ref()))?;
             }
 
             let remote_full = remote
                 .as_ref()
                 .map(|remote| strategy.flatten(&remote.doc))
                 .unwrap_or_default();
-            let base_full = match &state.base {
-                Some(base) => {
-                    let base_doc = if base.schema_epoch < schema_epoch {
-                        strategy.migrate_doc(&base.doc)?
-                    } else {
-                        base.doc.clone()
-                    };
-                    Some(strategy.flatten(&base_doc))
-                }
-                None => None,
-            };
-            let exclusions = cycle_exclusions(
-                strategy.as_ref(),
-                base_full.as_ref(),
-                &local_full,
-                &remote_full,
-            );
+            let base_full =
+                match &state.base {
+                    Some(base) if needs_base_migration => Some(strategy.flatten(
+                        &migrate_doc_in_background(&strategy, base.doc.clone(), cx).await?,
+                    )),
+                    Some(base) => Some(strategy.flatten(&base.doc)),
+                    None => None,
+                };
+            let base_server_version = state.base.as_ref().map(|base| base.server_version);
+            let (remote, remote_full, views) = cx
+                .background_spawn({
+                    let strategy = strategy.clone();
+                    let local_full = local_full.clone();
+                    async move {
+                        let views = cycle_views(
+                            strategy.as_ref(),
+                            base_full.as_ref(),
+                            base_server_version,
+                            &local_full,
+                            &remote_full,
+                            remote.as_ref(),
+                            remote_migrated,
+                        );
+                        (remote, remote_full, views)
+                    }
+                })
+                .await;
+            let CycleViews {
+                exclusions,
+                local: local_view,
+                remote: remote_paths,
+                base: base_paths,
+            } = views;
 
-            let mut local_view = local_full.clone();
-            let mut remote_paths = remote_full.clone();
-            exclusions.strip(&mut local_view);
-            exclusions.strip(&mut remote_paths);
-            let mut base_paths = base_full;
-            if let Some(base_paths) = &mut base_paths {
-                exclusions.strip(base_paths);
-            }
-
-            let mut used_approval = None;
-            let needs_first_sync_choice = match &remote {
-                Some(_) => local_view != remote_paths,
-                None => !local_view.is_empty(),
-            };
-            let merge = match (&base_paths, &remote) {
-                (Some(base_paths), _) => merge_three_way(base_paths, &local_view, &remote_paths),
+            let needs_first_sync_choice = state.force_first_sync
+                || match &remote {
+                    Some(_) => local_view != remote_paths,
+                    None => !local_view.is_empty(),
+                };
+            let (merge, first_sync_choice) = match (&base_paths, &remote) {
+                (Some(base_paths), _) => (
+                    strategy.merge(base_paths, &local_view, &local_full, &remote_paths),
+                    None,
+                ),
                 (None, remote) if needs_first_sync_choice => {
                     let preview = FirstSyncPreview {
                         account_id,
                         group_id: group_id.clone(),
-                        remote_document_id: remote
-                            .as_ref()
-                            .map(|remote| remote.document_id.clone()),
                         remote_version: remote.as_ref().map(|remote| remote.version),
                         local: local_view.clone(),
                         remote: remote_paths.clone(),
@@ -1393,505 +2192,1332 @@ impl SettingsSyncEngine {
                     })?;
                     let Some(choice) = choice else {
                         engine.update(cx, |engine, _| engine.approved_first_sync = None)?;
-                        set_pending_decision(
-                            engine,
-                            Some(PendingDecision::FirstSync(preview)),
-                            cx,
-                        )?;
-                        return store_state(
-                            engine,
-                            cx,
-                            fs.as_ref(),
-                            &state_file_path,
-                            state,
-                            &state_before_sync,
-                            generation,
-                        )
-                        .await;
+                        return cycle_state
+                            .ask(cx, PendingDecision::FirstSync(preview), state)
+                            .await;
                     };
-                    let merge = preview.merge(choice);
-                    used_approval = Some(preview);
-                    merge
+                    (preview.merge_with(strategy.as_ref(), choice), Some(choice))
                 }
-                (None, _) => merge_three_way(&PathMap::new(), &local_view, &remote_paths),
+                (None, _) => (
+                    strategy.merge(&PathMap::new(), &local_view, &local_full, &remote_paths),
+                    None,
+                ),
             };
             set_pending_decision(engine, None, cx)?;
 
-            let cloud_is_current = remote.is_some() && remote_full == merge.merged;
-            if cloud_is_current {
+            let (target, dropped) = exclusions.restore_reporting_drops(&local_full, &merge.merged);
+            if let Some(path) = dropped.first() {
+                if base_paths.is_none() {
+                    engine.update(cx, |engine, _| engine.approved_first_sync = None)?;
+                }
+                anyhow::bail!(
+                    "the synced settings replace or remove {path}, which holds settings excluded on this device; exclude {path} or move the excluded settings before syncing"
+                );
+            }
+
+            if let Some(current_remote) = &remote
+                && !remote_had_excluded
+                && !state.require_server_bump
+                && remote_full == merge.merged
+            {
+                if state.pending_pushes.len() >= MAX_PENDING_PUSHES {
+                    log::warn!(
+                        "settings sync: too many unresolved prior pushes, pausing settings sync"
+                    );
+                    return Err(anyhow::Error::new(PendingPushLimitReached));
+                }
                 break CycleOutcome {
                     group_id,
-                    new_base: remote.as_ref().map(base_from_remote),
+                    new_base: SyncBase {
+                        server_version: current_remote.version,
+                        schema_epoch: current_remote.schema_epoch,
+                        doc: current_remote.doc.clone(),
+                    },
+                    pushed_base: None,
                     remote,
-                    base_paths: base_paths.unwrap_or_default(),
+                    local_view,
                     merged: merge.merged,
+                    target,
                     conflicts: merge.conflicts,
                     exclusions,
-                    used_approval,
                 };
             }
 
-            let push_valid = server.account_id() == Some(account_id)
-                && push_inputs_unchanged(
-                    engine,
+            let pointers = exclusions.pointers();
+            anyhow::ensure!(
+                pointers.len() <= MAX_EXCLUSIONS,
+                "the settings exclude {} paths from the sync, the built-in ones included, and the cloud accepts {MAX_EXCLUSIONS}; not uploading until some are removed",
+                pointers.len()
+            );
+            let exclusion_bytes = pointers.iter().map(String::len).sum::<usize>();
+            anyhow::ensure!(
+                exclusion_bytes <= MAX_EXCLUSION_BYTES,
+                "the settings exclusions total {exclusion_bytes} bytes, the built-in ones included, and the cloud accepts {MAX_EXCLUSION_BYTES}; not uploading until some are shortened or removed"
+            );
+            if !cycle_state
+                .inputs_unchanged(cx, &document_path, &local_text)
+                .await?
+            {
+                log::info!("settings sync: inputs changed mid-cycle, skipping the push");
+                cycle_state.reschedule(cx)?;
+                return Ok(CycleEnd::Abandoned);
+            }
+            let expected_device_id = device_id
+                .clone()
+                .or_else(|| state.device_id.clone())
+                .filter(|device_id| !device_id.is_empty())
+                .context("the cloud did not return a device id for this device")?;
+            let doc = strategy.unflatten(&merge.merged);
+            let expected_version = remote.as_ref().map_or(1, |remote| remote.version + 1);
+            let empty_base = PathMap::new();
+            let rebase_base = match base_paths.as_ref() {
+                Some(base_paths) => base_paths,
+                None if first_sync_choice == Some(FirstSyncChoice::ReplaceLocal) => &local_view,
+                None => &empty_base,
+            };
+            let rebased = base_after_push(rebase_base, &local_view, &merge.merged);
+            let rebased_version = if rebased == merge.merged {
+                expected_version
+            } else {
+                state.base.as_ref().map_or(0, |base| base.server_version)
+            };
+            let rebased_doc = strategy.unflatten(&rebased);
+            let pushed_base = SyncBase {
+                server_version: rebased_version,
+                schema_epoch,
+                doc: rebased_doc,
+            };
+            let (operation_id, reused_pending_push) = match cycle_state
+                .store_pending_push(
                     cx,
-                    fs.as_ref(),
+                    &mut state,
                     &document_path,
                     &local_text,
-                    generation,
+                    &group_id,
+                    expected_version,
+                    &pushed_base,
                 )
                 .await?
-                && server.account_id() == Some(account_id);
-            if !push_valid {
-                log::info!("settings sync: inputs changed mid-cycle, skipping the push");
-                if server.account_id() == Some(account_id) {
-                    engine.update(cx, |engine, cx| engine.schedule_sync(cx))?;
+            {
+                PendingPushReservation::Reserved {
+                    operation_id,
+                    reused,
+                } => (operation_id, reused),
+                PendingPushReservation::LimitReached => {
+                    return Err(anyhow::Error::new(PendingPushLimitReached));
                 }
-                return Ok(());
+                PendingPushReservation::Abandoned => {
+                    return Ok(CycleEnd::Abandoned);
+                }
+            };
+            #[cfg(test)]
+            if let Some(hook) = engine
+                .update(cx, |engine, _| {
+                    engine.after_pending_push_persist_hook.take()
+                })
+                .ok()
+                .flatten()
+            {
+                hook().await;
             }
-            let doc = strategy.unflatten(&merge.merged);
+            if !cycle_state
+                .inputs_unchanged(cx, &document_path, &local_text)
+                .await?
+            {
+                log::info!("settings sync: inputs changed before push, skipping the push");
+                cycle_state
+                    .best_effort_remove_pending_push(
+                        cx,
+                        &mut state,
+                        &operation_id,
+                        reused_pending_push,
+                        "unsent",
+                    )
+                    .await;
+                if cycle_state.may_proceed(cx)? {
+                    cycle_state.reschedule(cx)?;
+                }
+                return Ok(CycleEnd::Abandoned);
+            }
             let push_result = match server
                 .push(
                     account_id,
                     UpdateSyncedSettingsBody {
                         kind: document_kind.to_string(),
                         base_version: remote.as_ref().map(|remote| remote.version),
-                        base_document_id: remote.as_ref().map(|remote| remote.document_id.clone()),
                         schema_epoch,
                         doc: doc.clone(),
                         expected_group_id: group_id.clone(),
-                        exclusions: exclusions.pointers(),
+                        expected_device_id,
+                        exclusions: pointers,
+                        operation_id: operation_id.clone(),
                     },
                 )
                 .await
             {
                 Ok(push_result) => push_result,
-                Err(_) if server.account_id() != Some(account_id) => return Ok(()),
-                Err(error) => return Err(error).context("pushing synced settings"),
+                Err(error) => {
+                    if is_definitive_non_commit_error(&error) {
+                        cycle_state
+                            .best_effort_remove_pending_push(
+                                cx,
+                                &mut state,
+                                &operation_id,
+                                reused_pending_push,
+                                "rejected",
+                            )
+                            .await;
+                    }
+                    return Err(error).context("pushing synced settings");
+                }
             };
 
+            if let UpdateSyncedSettingsResult::Written(UpdateSyncedSettingsResponse { version }) =
+                push_result
+            {
+                state
+                    .pending_pushes
+                    .retain(|pending| pending.expected_version > version);
+                let pushed_base = SyncBase {
+                    server_version: if rebased == merge.merged {
+                        version
+                    } else {
+                        rebased_version
+                    },
+                    ..pushed_base
+                };
+                break CycleOutcome {
+                    group_id,
+                    remote,
+                    local_view,
+                    merged: merge.merged,
+                    target,
+                    conflicts: merge.conflicts,
+                    new_base: SyncBase {
+                        server_version: version,
+                        schema_epoch,
+                        doc,
+                    },
+                    pushed_base: Some(pushed_base),
+                    exclusions,
+                };
+            }
+            if !reused_pending_push
+                && cycle_state
+                    .remove_pending_push(cx, &mut state, &operation_id)
+                    .await?
+                    == CycleEnd::Abandoned
+            {
+                return Ok(CycleEnd::Abandoned);
+            }
             match push_result {
-                PushResult::Written {
-                    version,
-                    group_id: written_group_id,
-                    document_id,
-                } => {
-                    state.group_id = Some(written_group_id.clone());
-                    break CycleOutcome {
-                        group_id: written_group_id,
-                        remote,
-                        base_paths: base_paths.unwrap_or_default(),
-                        merged: merge.merged,
-                        conflicts: merge.conflicts,
-                        new_base: Some(SyncBase {
-                            document_id,
-                            server_version: version,
-                            schema_epoch,
-                            doc,
-                        }),
-                        exclusions,
-                        used_approval,
-                    };
+                UpdateSyncedSettingsResult::Conflict => {
+                    wait_before_next_attempt(&mut attempts, cx).await?;
                 }
-                PushResult::Conflict {
-                    group_id: conflict_group_id,
-                    current,
-                } => {
-                    if conflict_group_id.as_deref() != Some(group_id.as_str()) {
-                        log::info!("settings sync: sync group changed mid-cycle, restarting");
-                        engine.update(cx, |engine, cx| engine.schedule_sync(cx))?;
-                        return store_state(
-                            engine,
-                            cx,
-                            fs.as_ref(),
-                            &state_file_path,
-                            state,
-                            &state_before_sync,
-                            generation,
-                        )
-                        .await;
-                    }
-                    attempts += 1;
-                    if attempts >= MAX_PUSH_ATTEMPTS {
-                        log::warn!(
-                            "settings sync: pausing after {attempts} conflicting pushes in a row"
-                        );
-                        engine.update(cx, |engine, cx| {
-                            engine.paused = true;
-                            cx.emit(SettingsSyncEvent::Paused(PauseReason::RepeatedConflicts));
-                            cx.notify();
-                        })?;
-                        return store_state(
-                            engine,
-                            cx,
-                            fs.as_ref(),
-                            &state_file_path,
-                            state,
-                            &state_before_sync,
-                            generation,
-                        )
-                        .await;
-                    }
-                    let jitter = Duration::from_millis(
-                        rand::rng().random_range(0..=PUSH_RETRY_MAX_JITTER_MILLIS),
+                UpdateSyncedSettingsResult::HostNotRegistered
+                | UpdateSyncedSettingsResult::GroupChanged => {
+                    let message = if push_result == UpdateSyncedSettingsResult::GroupChanged {
+                        "settings sync: this device moved to another sync group, restarting"
+                    } else {
+                        "settings sync: this device left its sync group, restarting"
+                    };
+                    log::info!("{message}");
+                    cycle_state.reschedule(cx)?;
+                    return Ok(CycleEnd::Abandoned);
+                }
+                UpdateSyncedSettingsResult::Busy => {
+                    log::info!(
+                        "settings sync: another change of the account is in progress, rescheduling"
                     );
-                    cx.background_executor()
-                        .timer(PUSH_RETRY_BACKOFF * attempts as u32 + jitter)
-                        .await;
-                    fetched = FetchResult {
-                        group_id: conflict_group_id,
-                        document: current,
-                    };
+                    cx.background_executor().timer(push_retry_jitter()).await;
+                    cycle_state.reschedule(cx)?;
+                    return Ok(CycleEnd::Abandoned);
                 }
-                PushResult::NotRegistered => {
-                    log::info!("settings sync: this device left its sync group, restarting");
-                    engine.update(cx, |engine, cx| engine.schedule_sync(cx))?;
-                    return store_state(
-                        engine,
-                        cx,
-                        fs.as_ref(),
-                        &state_file_path,
-                        state,
-                        &state_before_sync,
-                        generation,
-                    )
-                    .await;
-                }
+                UpdateSyncedSettingsResult::Written(_) => {}
             }
         };
-
-        if server.account_id() != Some(account_id) {
-            log::info!("settings sync: account changed mid-cycle, skipping the apply");
-            return Ok(());
-        }
-        if !sync_still_enabled(engine, cx)? {
-            log::info!("settings sync: disabled mid-cycle, skipping the apply");
-            return Ok(());
-        }
 
         let CycleOutcome {
             group_id,
             remote,
-            base_paths,
+            local_view,
             merged,
+            target,
             conflicts,
             new_base,
+            pushed_base,
             exclusions,
-            used_approval,
         } = outcome;
-        let mut local_view = local_full.clone();
-        exclusions.strip(&mut local_view);
+        let pushed = pushed_base.is_some();
 
-        let mut conflicts = conflicts
+        let conflicts = conflicts
             .into_iter()
-            .filter(|conflict| {
-                let local_value = local_view.get(&conflict.path);
-                local_value != base_paths.get(&conflict.path)
-                    && local_value != merged.get(&conflict.path)
-            })
-            .map(|conflict| Conflict {
-                local: local_view.get(&conflict.path).cloned(),
-                remote: merged.get(&conflict.path).cloned(),
+            .filter(|path| local_view.get(path) != merged.get(path))
+            .collect::<Vec<_>>();
+        let mut host_labels = BTreeMap::new();
+        if !conflicts.is_empty() {
+            match server.list_hosts(account_id).await {
+                Ok(hosts) => {
+                    host_labels.extend(hosts.into_iter().map(|host| (host.system_id, host.label)))
+                }
+                Err(error) => {
+                    log::warn!("settings sync: could not name the devices of a conflict: {error:#}")
+                }
+            }
+            if let Some(this_system_id) = server.system_id() {
+                host_labels.remove(&this_system_id);
+            }
+        }
+        let conflicts = conflicts
+            .into_iter()
+            .map(|path| Conflict {
+                local: local_view.get(&path).cloned(),
+                local_unredacted: local_full.get(&path).cloned(),
+                remote: value_under(&merged, &path),
                 changed_by: remote
                     .as_ref()
-                    .and_then(|remote| conflict_author(remote, &conflict.path)),
-                ..conflict
+                    .and_then(|remote| host_labels.get(conflict_author(remote, &path)).cloned()),
+                path,
             })
             .collect::<Vec<_>>();
 
-        let target = exclusions.restore(&local_full, &merged);
-        let mut applied = true;
-        if target != local_full {
-            match strategy.apply(&local_text, &local_full, &target) {
-                Ok(new_text) => {
-                    if new_text != local_text
-                        && !Self::write_document_if_unchanged(
-                            engine,
-                            cx,
-                            document_path.clone(),
-                            local_text.clone(),
-                            new_text,
-                            move |engine, cx| {
-                                engine.fence_holds(generation)
-                                    && engine.server.account_id() == Some(account_id)
-                                    && sync_enabled(cx)
-                                    && !engine.paused
-                            },
-                        )
-                        .await?
-                    {
-                        log::info!(
-                            "settings sync: settings file or sync state changed mid-cycle, rescheduling"
-                        );
-                        engine.update(cx, |engine, cx| engine.schedule_sync(cx))?;
-                        applied = false;
-                    }
+        let (synced_view, new_text) = cx
+            .background_spawn({
+                let strategy = strategy.clone();
+                let local_text = local_text.clone();
+                let merged = merged.clone();
+                async move {
+                    let new_text = if target == *local_full {
+                        Ok(local_text)
+                    } else {
+                        strategy.apply(&local_text, &local_full, &target)
+                    };
+                    (exclusions.local_view(&target, merged.keys()), new_text)
                 }
-                Err(error) => {
-                    log::error!(
-                        "settings sync: pausing, could not apply synced settings: {error:#}"
-                    );
-                    applied = false;
-                    engine.update(cx, |engine, cx| {
-                        engine.paused = true;
-                        cx.emit(SettingsSyncEvent::Paused(PauseReason::ApplyFailed));
-                    })?;
+            })
+            .await;
+        let applied_base = if synced_view == merged {
+            new_base
+        } else {
+            SyncBase {
+                schema_epoch,
+                doc: strategy.unflatten(&synced_view),
+                ..new_base
+            }
+        };
+        let inputs_unchanged = cycle_state
+            .inputs_unchanged(cx, &document_path, &local_text)
+            .await?;
+        let mut applied = false;
+        let mut paused = false;
+        let mut state_persisted = None;
+        let mut check_pushed_on_disk = None;
+        match new_text {
+            Ok(new_text) if inputs_unchanged && new_text == local_text => {
+                applied = true;
+            }
+            Ok(new_text) if inputs_unchanged => {
+                let mut staged_base_state = state.clone();
+                if let Some(pushed_base) = &pushed_base {
+                    staged_base_state.base = Some(pushed_base.clone());
+                    staged_base_state.force_first_sync = false;
+                    staged_base_state.require_server_bump = false;
                 }
-            }
-        }
-
-        let synced = applied && new_base.is_some();
-        if let Some(new_base) = new_base {
-            state.base = Some(if applied {
-                new_base
-            } else {
-                SyncBase {
-                    schema_epoch,
-                    doc: strategy.unflatten(&local_view),
-                    ..new_base
-                }
-            });
-        }
-        let mut conflict_labels = BTreeMap::new();
-        if !conflicts.is_empty()
-            && let Ok(hosts) = server.list_hosts(account_id).await
-        {
-            conflict_labels.extend(hosts.into_iter().map(|host| (host.system_id, host.label)));
-        }
-        for conflict in &mut conflicts {
-            if conflict.changed_by == server.system_id() {
-                conflict.changed_by = None;
-            }
-            if let Some(label) = conflict
-                .changed_by
-                .as_ref()
-                .and_then(|system_id| conflict_labels.get(system_id))
-            {
-                conflict.changed_by = Some(label.clone());
-            }
-        }
-
-        let stored = store_state(
-            engine,
-            cx,
-            fs.as_ref(),
-            &state_file_path,
-            state,
-            &state_before_sync,
-            generation,
-        )
-        .await;
-        engine.update(cx, |engine, cx| {
-            if synced {
-                if let Some(used_approval) = &used_approval
-                    && engine
-                        .approved_first_sync
-                        .as_ref()
-                        .is_some_and(|approved| approved.preview == *used_approval)
-                {
-                    engine.approved_first_sync = None;
-                }
-                engine.status.last_synced_at = Some(SystemTime::now());
-            }
-            if synced || !conflicts.is_empty() {
-                let mut retained = engine
-                    .recent_conflicts
-                    .take()
-                    .filter(|recent| recent.account_id == account_id && recent.group_id == group_id)
-                    .map(|recent| recent.conflicts)
-                    .unwrap_or_default();
-                retained.retain(|recent| {
-                    merged.get(&recent.path) == recent.remote.as_ref()
-                        && conflicts
-                            .iter()
-                            .all(|conflict| conflict.path != recent.path)
-                });
-                retained.extend(conflicts.iter().cloned());
-                retained.sort_by(|left, right| left.path.cmp(&right.path));
-                engine.recent_conflicts = (!retained.is_empty()).then(|| ConflictBatch {
+                let request = LocalApplyRequest {
+                    document_path: document_path.clone(),
+                    expected_settings_text: local_text,
+                    new_settings_text: new_text.clone(),
                     account_id,
                     group_id: group_id.clone(),
-                    conflicts: retained,
-                });
+                    commit: Some(LocalApplyCommit {
+                        expected_state_text: cycle_state.text_before_sync.clone(),
+                        staged_base_state,
+                        next_base: applied_base.clone(),
+                    }),
+                };
+                match Self::apply_local_document(engine, cx, request, move |engine, cx| {
+                    engine.cycle_may_proceed(generation, account_id, cx)
+                })
+                .await?
+                {
+                    LocalApplyOutcome::Committed => {
+                        applied = true;
+                        state_persisted = Some(Ok(CycleEnd::Completed));
+                    }
+                    LocalApplyOutcome::CommitFailed(error) => {
+                        applied = true;
+                        state_persisted = Some(Err(error));
+                    }
+                    LocalApplyOutcome::StateChangedAfterWrite => {
+                        applied = true;
+                        state_persisted = Some(cycle_state.abandon_for_external_state_change(cx));
+                    }
+                    LocalApplyOutcome::Failed(error) => {
+                        state_persisted = Some(Err(error));
+                    }
+                    LocalApplyOutcome::Aborted { rolled_back } => {
+                        if let Some((rolled_back_state, rolled_back_text)) = rolled_back {
+                            cycle_state.state_before_sync = rolled_back_state;
+                            cycle_state.text_before_sync = Some(rolled_back_text);
+                        }
+                        check_pushed_on_disk = Some(new_text);
+                    }
+                }
             }
-            if !conflicts.is_empty() {
-                for conflict in &conflicts {
+            Ok(new_text) => check_pushed_on_disk = Some(new_text),
+            Err(error) if inputs_unchanged => {
+                log::error!("settings sync: pausing, could not apply synced settings: {error:#}");
+                engine.update(cx, |engine, cx| {
+                    engine.pause(PauseReason::UnverifiableApply, cx)
+                })?;
+                paused = true;
+            }
+            Err(_) => {
+                log::info!("settings sync: inputs changed mid-cycle, skipping the apply");
+                cycle_state.reschedule(cx)?;
+            }
+        }
+        if let Some(new_text) = check_pushed_on_disk {
+            if pushed && file_matches(fs.as_ref(), &document_path, &new_text).await {
+                applied = true;
+            } else {
+                log::info!(
+                    "settings sync: settings file or sync state changed mid-cycle, rescheduling"
+                );
+                cycle_state.reschedule(cx)?;
+            }
+        }
+
+        let stored = match state_persisted {
+            Some(stored) => stored,
+            None => {
+                if applied {
+                    state.base = Some(applied_base);
+                    state.force_first_sync = false;
+                    if pushed {
+                        state.require_server_bump = false;
+                    }
+                } else if let Some(pushed_base) = pushed_base {
+                    state.base = Some(pushed_base);
+                    state.force_first_sync = false;
+                    state.require_server_bump = false;
+                }
+                state.pending_apply = None;
+                cycle_state.store(cx, state).await
+            }
+        };
+        if !applied && !pushed {
+            return if paused {
+                stored
+            } else {
+                stored.map(|_| CycleEnd::Abandoned)
+            };
+        }
+        let cycle_completed = stored.as_ref().ok() == Some(&CycleEnd::Completed);
+        engine.update(cx, |engine, cx| {
+            if engine.state_generation == generation {
+                engine.record_cycle_outcome(
+                    account_id,
+                    group_id,
+                    applied,
+                    cycle_completed,
+                    &merged,
+                    conflicts,
+                    cx,
+                );
+            }
+        })?;
+
+        stored
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_cycle_outcome(
+        &mut self,
+        account_id: u32,
+        group_id: String,
+        applied: bool,
+        cycle_completed: bool,
+        merged: &PathMap,
+        conflicts: Vec<Conflict>,
+        cx: &mut Context<Self>,
+    ) {
+        if applied {
+            self.approved_first_sync = None;
+            if cycle_completed {
+                self.status
+                    .last_synced
+                    .insert(account_id, SystemTime::now());
+            }
+        }
+        let mut retained = match self.recent_conflicts.take() {
+            Some(recent) if recent.account_id == account_id && recent.group_id == group_id => {
+                recent.conflicts
+            }
+            _ => {
+                self.unannounced_conflict_paths.clear();
+                Vec::new()
+            }
+        };
+        let conflict_paths = conflicts
+            .iter()
+            .map(|conflict| &conflict.path)
+            .collect::<BTreeSet<_>>();
+        retained.retain(|recent| {
+            value_under(merged, &recent.path) == recent.remote
+                && !conflict_paths.contains(&recent.path)
+        });
+        retained.extend(conflicts.iter().cloned());
+        retained.sort_by(|left, right| left.path.cmp(&right.path));
+        self.unannounced_conflict_paths
+            .extend(conflicts.iter().map(|conflict| conflict.path.clone()));
+        self.unannounced_conflict_paths.retain(|path| {
+            retained
+                .binary_search_by(|conflict| conflict.path.cmp(path))
+                .is_ok()
+        });
+        if applied {
+            let announced_paths = std::mem::take(&mut self.unannounced_conflict_paths);
+            if !announced_paths.is_empty() {
+                for conflict in retained
+                    .iter()
+                    .filter(|conflict| announced_paths.contains(&conflict.path))
+                {
                     log::warn!(
                         "settings sync: conflict at {}, kept the remote side from {}",
                         conflict.path,
                         conflict.changed_by.as_deref().unwrap_or("another device")
                     );
                 }
-                cx.emit(SettingsSyncEvent::ConflictsResolved(ConflictBatch {
-                    account_id,
-                    group_id,
-                    conflicts,
-                }));
+                cx.emit(SettingsSyncEvent::ConflictsResolved);
             }
-            cx.notify();
-        })?;
-
-        stored
+        }
+        self.recent_conflicts = (!retained.is_empty()).then(|| ConflictBatch {
+            account_id,
+            group_id,
+            conflicts: retained,
+        });
+        cx.notify();
     }
 }
 
-#[cfg(test)]
-pub(crate) async fn load_state(fs: &dyn Fs, state_file_path: &Path) -> SyncState {
-    current_state(None, load_state_file(fs, state_file_path).await.state)
-}
-
-async fn load_state_file(fs: &dyn Fs, state_file_path: &Path) -> LoadedState {
-    let text = match fs.load(state_file_path).await {
-        Ok(text) => text,
-        Err(error) => {
-            let missing = error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                || !fs.is_file(state_file_path).await;
-            if !missing {
-                log::warn!("settings sync: failed to read the state file: {error:#}");
-            }
-            return LoadedState {
-                state: missing.then(SyncState::default),
-                text: String::new(),
-            };
-        }
-    };
-    let state = match serde_json::from_str::<SyncState>(&text) {
-        Ok(state) if state.format_version <= SYNC_STATE_FORMAT_VERSION => Some(state),
-        Ok(state) => {
-            log::warn!(
-                "settings sync: state file has a newer format ({}), starting fresh",
-                state.format_version
-            );
-            None
-        }
-        Err(error) => {
-            log::warn!("settings sync: failed to parse state file, starting fresh: {error:#}");
-            None
-        }
-    };
-    LoadedState { state, text }
-}
-
-fn current_state(memory: Option<SyncState>, disk: Option<SyncState>) -> SyncState {
-    disk.or(memory).unwrap_or_default()
-}
-
-async fn update_state(
-    engine: &WeakEntity<SettingsSyncEngine>,
-    cx: &mut AsyncApp,
+pub(crate) async fn write_pre_apply_backup(
     fs: &dyn Fs,
     state_file_path: &Path,
-    mut update: impl FnMut(&mut SyncState) -> bool,
+    settings_text: &str,
+) {
+    let Some(parent) = state_file_path.parent() else {
+        return;
+    };
+    if !parent.as_os_str().is_empty()
+        && let Err(error) = fs.create_dir(parent).await
+    {
+        log::warn!("settings sync: failed to create the backup directory: {error:#}");
+        return;
+    }
+    let newest_backup = parent.join(pre_apply_backup_file_name(0));
+    if file_matches(fs, &newest_backup, settings_text).await {
+        return;
+    }
+    for slot in (1..PRE_APPLY_BACKUP_SLOTS).rev() {
+        let source = parent.join(pre_apply_backup_file_name(slot - 1));
+        let target = parent.join(pre_apply_backup_file_name(slot));
+        if fs.is_file(&source).await
+            && let Err(error) = fs
+                .rename(
+                    &source,
+                    &target,
+                    RenameOptions {
+                        overwrite: true,
+                        ..RenameOptions::default()
+                    },
+                )
+                .await
+        {
+            log::warn!("settings sync: failed to rotate a pre-apply backup: {error:#}");
+        }
+    }
+    if let Err(error) = fs
+        .atomic_write(newest_backup, settings_text.to_string())
+        .await
+    {
+        log::warn!("settings sync: failed to write the pre-apply backup: {error:#}");
+    }
+}
+
+pub(crate) fn sha256_hex(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("the settings file cannot be synced until it parses")]
+struct InvalidLocalDocument;
+
+#[derive(Debug, thiserror::Error)]
+#[error("settings.json uses deprecated settings, update it to the current format to sync")]
+struct MigrationRequired;
+
+#[derive(Debug, thiserror::Error)]
+#[error("the synced settings were saved by a newer version of Zed, update Zed to sync")]
+struct UpdateRequired;
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "other devices changed the synced settings during {MAX_PUSH_ATTEMPTS} attempts in a row, pausing settings sync"
+)]
+struct RepeatedConflicts;
+
+#[derive(Debug, thiserror::Error)]
+#[error("too many prior settings sync uploads are still unresolved, pausing settings sync")]
+struct PendingPushLimitReached;
+
+enum LoadedStateFile {
+    Present { state: SyncState, text: String },
+    Missing,
+    Corrupt { text: Option<String> },
+    UpdateRequired,
+}
+
+struct LocalApplyRequest {
+    document_path: PathBuf,
+    expected_settings_text: String,
+    new_settings_text: String,
+    account_id: u32,
+    group_id: String,
+    commit: Option<LocalApplyCommit>,
+}
+
+struct LocalApplyCommit {
+    expected_state_text: Option<String>,
+    staged_base_state: SyncState,
+    next_base: SyncBase,
+}
+
+enum LocalApplyOutcome {
+    Committed,
+    CommitFailed(anyhow::Error),
+    StateChangedAfterWrite,
+    Failed(anyhow::Error),
+    Aborted {
+        rolled_back: Option<(SyncState, String)>,
+    },
+}
+
+#[derive(PartialEq)]
+enum SyncTrigger {
+    Debounced,
+    Immediate,
+    PollScheduleChanged,
+    RemoteChanged { version: u64 },
+}
+
+#[derive(PartialEq)]
+enum CycleEnd {
+    Completed,
+    Abandoned,
+}
+
+enum PendingPushReservation {
+    Reserved { operation_id: String, reused: bool },
+    LimitReached,
+    Abandoned,
+}
+
+struct CycleState<'a> {
+    engine: &'a WeakEntity<SettingsSyncEngine>,
+    fs: &'a dyn Fs,
+    state_file_path: &'a Path,
+    state_write_lock: &'a Arc<Mutex<()>>,
+    state_before_sync: SyncState,
+    text_before_sync: Option<String>,
+    generation: u64,
+    account_id: u32,
+}
+
+impl CycleState<'_> {
+    fn may_proceed(&self, cx: &AsyncApp) -> Result<bool> {
+        self.engine.read_with(cx, |engine, cx| {
+            engine.cycle_may_proceed(self.generation, self.account_id, cx)
+        })
+    }
+
+    fn generation_matches(&self, cx: &AsyncApp) -> Result<bool> {
+        self.engine
+            .read_with(cx, |engine, _| engine.state_generation == self.generation)
+    }
+
+    async fn lock(&self, cx: &AsyncApp) -> Result<StateWriteGuard> {
+        lock_state_write(self.fs, self.state_file_path, self.state_write_lock, cx).await
+    }
+
+    async fn inputs_unchanged(
+        &self,
+        cx: &AsyncApp,
+        document_path: &Path,
+        local_text: &str,
+    ) -> Result<bool> {
+        let settings_unchanged = file_matches(self.fs, document_path, local_text).await;
+        let state_unchanged = read_state_text(self.fs, self.state_file_path)
+            .await
+            .is_ok_and(|text_on_disk| text_on_disk == self.text_before_sync);
+        Ok(settings_unchanged && state_unchanged && self.may_proceed(cx)?)
+    }
+
+    fn reschedule(&self, cx: &mut AsyncApp) -> Result<()> {
+        self.engine.update(cx, |engine, _| engine.schedule_sync())
+    }
+
+    fn abandon_for_external_state_change(&self, cx: &mut AsyncApp) -> Result<CycleEnd> {
+        log::info!(
+            "settings sync: another Zed process changed the sync state mid-cycle, rescheduling"
+        );
+        self.reschedule(cx)?;
+        Ok(CycleEnd::Abandoned)
+    }
+
+    async fn state_unchanged_or_reschedule(&self, cx: &mut AsyncApp) -> Result<bool> {
+        if read_state_text(self.fs, self.state_file_path).await? != self.text_before_sync {
+            self.abandon_for_external_state_change(cx)?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn finish_write(
+        &mut self,
+        cx: &mut AsyncApp,
+        state: SyncState,
+        written_text: Option<String>,
+    ) -> Result<()> {
+        self.engine.update(cx, |engine, _| {
+            if engine.state_generation == self.generation {
+                engine.state = Some(state.clone());
+            }
+        })?;
+        self.state_before_sync = state;
+        if let Some(written_text) = written_text {
+            self.text_before_sync = Some(written_text);
+        }
+        Ok(())
+    }
+
+    async fn ask(
+        &mut self,
+        cx: &mut AsyncApp,
+        decision: PendingDecision,
+        state: SyncState,
+    ) -> Result<CycleEnd> {
+        if self.store(cx, state).await? == CycleEnd::Abandoned || !self.may_proceed(cx)? {
+            return Ok(CycleEnd::Abandoned);
+        }
+        set_pending_decision(self.engine, Some(decision), cx)?;
+        Ok(CycleEnd::Completed)
+    }
+
+    async fn store(&mut self, cx: &mut AsyncApp, state: SyncState) -> Result<CycleEnd> {
+        let _state_write_guard = self.lock(cx).await?;
+        if !self.generation_matches(cx)? {
+            return Ok(CycleEnd::Abandoned);
+        }
+        if !self.state_unchanged_or_reschedule(cx).await? {
+            return Ok(CycleEnd::Abandoned);
+        }
+        let written_text = if state == self.state_before_sync {
+            None
+        } else {
+            Some(
+                write_state_file_locked(self.fs, self.state_file_path, &state)
+                    .await
+                    .context("persisting sync state")?,
+            )
+        };
+        self.finish_write(cx, state, written_text)?;
+        Ok(CycleEnd::Completed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn store_pending_push(
+        &mut self,
+        cx: &mut AsyncApp,
+        state: &mut SyncState,
+        document_path: &Path,
+        local_text: &str,
+        group_id: &str,
+        expected_version: u64,
+        base: &SyncBase,
+    ) -> Result<PendingPushReservation> {
+        let _state_write_guard = self.lock(cx).await?;
+        if !self.may_proceed(cx)? {
+            return Ok(PendingPushReservation::Abandoned);
+        }
+        if !file_matches(self.fs, document_path, local_text).await {
+            log::info!("settings sync: inputs changed mid-cycle, skipping the push");
+            self.reschedule(cx)?;
+            return Ok(PendingPushReservation::Abandoned);
+        }
+        if !self.state_unchanged_or_reschedule(cx).await? {
+            return Ok(PendingPushReservation::Abandoned);
+        }
+        let mut candidate = state.clone();
+        candidate.format_version = SYNC_STATE_FORMAT_VERSION;
+        candidate.retain_active_pending_pushes();
+        let (operation_id, reused) = if let Some(existing) =
+            candidate.pending_pushes.iter_mut().find(|existing| {
+                existing.group_id == group_id
+                    && existing.expected_version == expected_version
+                    && existing.base == *base
+            }) {
+            existing.reused = true;
+            (existing.operation_id.clone(), true)
+        } else {
+            if candidate.pending_pushes.len() >= MAX_PENDING_PUSHES {
+                log::warn!(
+                    "settings sync: too many unresolved prior pushes, pausing settings sync"
+                );
+                return Ok(PendingPushReservation::LimitReached);
+            }
+            let operation_id = Uuid::new_v4().to_string();
+            candidate.pending_pushes.push(PendingPush {
+                operation_id: operation_id.clone(),
+                group_id: group_id.to_owned(),
+                expected_version,
+                base: base.clone(),
+                reused: false,
+            });
+            (operation_id, false)
+        };
+        let written_text = if candidate == self.state_before_sync {
+            None
+        } else {
+            Some(
+                write_state_file_locked(self.fs, self.state_file_path, &candidate)
+                    .await
+                    .context("persisting sync state")?,
+            )
+        };
+        self.finish_write(cx, candidate.clone(), written_text)?;
+        *state = candidate;
+        Ok(PendingPushReservation::Reserved {
+            operation_id,
+            reused,
+        })
+    }
+
+    async fn best_effort_remove_pending_push(
+        &mut self,
+        cx: &mut AsyncApp,
+        state: &mut SyncState,
+        operation_id: &str,
+        reused: bool,
+        kind: &str,
+    ) {
+        if !reused && let Err(error) = self.remove_pending_push(cx, state, operation_id).await {
+            log::warn!("settings sync: failed to remove {kind} pending push: {error:#}");
+        }
+    }
+
+    async fn remove_pending_push(
+        &mut self,
+        cx: &mut AsyncApp,
+        state: &mut SyncState,
+        operation_id: &str,
+    ) -> Result<CycleEnd> {
+        let _state_write_guard = self.lock(cx).await?;
+        let (mut disk_state, disk_text) =
+            match load_state_file(self.fs, self.state_file_path).await? {
+                LoadedStateFile::Present { state, text } => (state, text),
+                LoadedStateFile::Missing | LoadedStateFile::Corrupt { .. } => {
+                    if !self.may_proceed(cx)? {
+                        return Ok(CycleEnd::Abandoned);
+                    }
+                    return self.abandon_for_external_state_change(cx);
+                }
+                LoadedStateFile::UpdateRequired => {
+                    return if self.may_proceed(cx)? {
+                        Err(anyhow::Error::new(UpdateRequired))
+                    } else {
+                        Ok(CycleEnd::Abandoned)
+                    };
+                }
+            };
+        let len_before = disk_state.pending_pushes.len();
+        disk_state
+            .pending_pushes
+            .retain(|pending| pending.operation_id != operation_id || pending.reused);
+        let persisted_text = if disk_state.pending_pushes.len() == len_before {
+            disk_text
+        } else {
+            disk_state.format_version = SYNC_STATE_FORMAT_VERSION;
+            write_state_file_locked(self.fs, self.state_file_path, &disk_state)
+                .await
+                .context("persisting sync state")?
+        };
+        let same_context = disk_state.same_context(state);
+        let may_proceed = self.engine.update(cx, |engine, cx| {
+            let matches = engine.state_generation == self.generation;
+            if matches && same_context {
+                engine.state = Some(disk_state.clone());
+            } else if let Some(in_memory) = &mut engine.state {
+                in_memory
+                    .pending_pushes
+                    .retain(|pending| pending.operation_id != operation_id || pending.reused);
+            }
+            engine.cycle_may_proceed(self.generation, self.account_id, cx)
+        })?;
+        if !may_proceed {
+            return Ok(CycleEnd::Abandoned);
+        }
+        if !same_context {
+            return self.abandon_for_external_state_change(cx);
+        }
+        self.state_before_sync = disk_state.clone();
+        self.text_before_sync = Some(persisted_text);
+        *state = disk_state;
+        Ok(CycleEnd::Completed)
+    }
+}
+
+struct ApprovedFirstSync {
+    preview: FirstSyncPreview,
+    choice: FirstSyncChoice,
+}
+
+impl SyncState {
+    fn for_account(account_id: u32) -> Self {
+        Self {
+            format_version: SYNC_STATE_FORMAT_VERSION,
+            user_id: Some(account_id),
+            ..Self::default()
+        }
+    }
+
+    fn clear_sync_progress(&mut self) {
+        self.base = None;
+        self.pending_pushes.clear();
+        self.pending_apply = None;
+        self.force_first_sync = false;
+        self.require_server_bump = false;
+    }
+
+    fn same_context(&self, other: &Self) -> bool {
+        self.user_id == other.user_id
+            && self.consented == other.consented
+            && self.group_id == other.group_id
+            && self.device_id == other.device_id
+            && self.base == other.base
+            && self.pending_apply == other.pending_apply
+            && self.force_first_sync == other.force_first_sync
+            && self.require_server_bump == other.require_server_bump
+    }
+
+    fn retain_active_pending_pushes(&mut self) {
+        let group_id = self.group_id.clone();
+        self.retain_active_pending_pushes_for(group_id.as_deref());
+    }
+
+    fn retain_active_pending_pushes_for(&mut self, group_id: Option<&str>) {
+        let base_version = self.base.as_ref().map(|base| base.server_version);
+        self.pending_pushes.retain(|pending| {
+            pending.expected_version > 0
+                && group_id == Some(pending.group_id.as_str())
+                && base_version.is_none_or(|version| version < pending.expected_version)
+        });
+    }
+}
+
+#[derive(Deserialize)]
+struct SyncStateVersionEnvelope {
+    format_version: Option<u64>,
+}
+
+struct CycleOutcome {
+    group_id: String,
+    remote: Option<SyncedSettings>,
+    local_view: PathMap,
+    merged: PathMap,
+    target: PathMap,
+    conflicts: Vec<SyncPath>,
+    new_base: SyncBase,
+    pushed_base: Option<SyncBase>,
+    exclusions: ExclusionSet,
+}
+
+struct CycleViews {
+    exclusions: ExclusionSet,
+    local: PathMap,
+    remote: PathMap,
+    base: Option<PathMap>,
+}
+
+fn is_not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
+}
+
+async fn file_matches(fs: &dyn Fs, path: &Path, expected: &str) -> bool {
+    fs.load(path).await.is_ok_and(|text| text == expected)
+}
+
+async fn read_state_text(fs: &dyn Fs, state_file_path: &Path) -> Result<Option<String>> {
+    match fs.load_bytes(state_file_path).await {
+        Ok(bytes) => Ok(String::from_utf8(bytes).ok()),
+        Err(error) if is_not_found(&error) => Ok(Some(String::new())),
+        Err(error) => Err(error).context("reading the settings sync state file"),
+    }
+}
+
+async fn load_state_file(fs: &dyn Fs, state_file_path: &Path) -> Result<LoadedStateFile> {
+    let text = read_state_text(fs, state_file_path).await?;
+    match text {
+        None => {
+            log::warn!("settings sync: the state file is not valid UTF-8, starting fresh");
+            Ok(LoadedStateFile::Corrupt { text: None })
+        }
+        Some(text) if text.is_empty() => Ok(LoadedStateFile::Missing),
+        Some(text) => {
+            if let Ok(SyncStateVersionEnvelope {
+                format_version: Some(version),
+            }) = serde_json::from_str::<SyncStateVersionEnvelope>(&text)
+            {
+                if version > SYNC_STATE_FORMAT_VERSION {
+                    log::warn!(
+                        "settings sync: state file has a newer format ({version}), not syncing"
+                    );
+                    return Ok(LoadedStateFile::UpdateRequired);
+                }
+                if version == 0 {
+                    log::warn!(
+                        "settings sync: state file has invalid format version 0, starting fresh"
+                    );
+                    return Ok(LoadedStateFile::Corrupt { text: Some(text) });
+                }
+            }
+            match serde_json::from_str::<SyncState>(&text) {
+                Ok(state) => Ok(LoadedStateFile::Present { state, text }),
+                Err(error) => {
+                    log::warn!(
+                        "settings sync: failed to parse state file, starting fresh: {error:#}"
+                    );
+                    Ok(LoadedStateFile::Corrupt { text: Some(text) })
+                }
+            }
+        }
+    }
+}
+
+struct StateWriteGuard {
+    _file_lock: FileLock,
+    _process_guard: OwnedMutexGuard<()>,
+}
+
+async fn lock_state_write(
+    fs: &dyn Fs,
+    state_file_path: &Path,
+    state_write_lock: &Arc<Mutex<()>>,
+    cx: &AsyncApp,
+) -> Result<StateWriteGuard> {
+    let process_guard = state_write_lock.clone().lock_owned().await;
+    let lock_path = state_write_lock_path(state_file_path);
+    ensure_parent_dir(fs, &lock_path).await?;
+    let mut lock_future = fs
+        .lock_file_at_path(&lock_path, FileLockKind::Exclusive)
+        .fuse();
+    let mut timeout = cx
+        .background_executor()
+        .timer(STATE_WRITE_LOCK_TIMEOUT)
+        .fuse();
+    let file_lock = futures::select_biased! {
+        lock = lock_future => lock.with_context(|| format!("locking {}", lock_path.display()))?,
+        _ = timeout => anyhow::bail!("timed out waiting for the settings sync lock"),
+    };
+    Ok(StateWriteGuard {
+        _file_lock: file_lock,
+        _process_guard: process_guard,
+    })
+}
+
+async fn ensure_parent_dir(fs: &dyn Fs, path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs.create_dir(parent).await?;
+    }
+    Ok(())
+}
+
+async fn load_optional_text(fs: &dyn Fs, path: &Path) -> Result<String> {
+    match fs.load(path).await {
+        Ok(text) => Ok(text),
+        Err(error) if is_not_found(&error) => Ok(String::new()),
+        Err(error) => Err(error).context("reading the settings file"),
+    }
+}
+
+async fn write_state_file_locked(
+    fs: &dyn Fs,
+    state_file_path: &Path,
+    state: &SyncState,
+) -> Result<String> {
+    ensure_parent_dir(fs, state_file_path).await?;
+    let text = serde_json::to_string_pretty(state)?;
+    fs.atomic_write(state_file_path.to_path_buf(), text.clone())
+        .await?;
+    Ok(text)
+}
+
+async fn write_document_file_locked(
+    fs: &dyn Fs,
+    document_path: &Path,
+    new_text: String,
+) -> Result<()> {
+    fs.atomic_write_target(document_path.to_path_buf(), new_text.into_bytes())
+        .await
+}
+
+async fn update_state_locked(
+    fs: &dyn Fs,
+    state_file_path: &Path,
+    state_write_lock: &Arc<Mutex<()>>,
+    cx: &AsyncApp,
+    mut update: impl FnMut(&mut SyncState) -> Result<bool>,
 ) -> Result<Option<SyncState>> {
-    for _ in 0..MAX_STATE_WRITE_ATTEMPTS {
-        let loaded_state = load_state_file(fs, state_file_path).await;
-        let memory_state = engine.read_with(cx, |engine, _| engine.state.clone())?;
-        let mut state = current_state(memory_state, loaded_state.state);
-        if !update(&mut state) {
-            return Ok(None);
-        }
-        if persist_state(fs, state_file_path, Some(&loaded_state.text), &state).await? {
-            return Ok(Some(state));
-        }
+    let _state_write_guard = lock_state_write(fs, state_file_path, state_write_lock, cx).await?;
+    let mut state = match load_state_file(fs, state_file_path).await? {
+        LoadedStateFile::Present { state, .. } => state,
+        LoadedStateFile::Missing | LoadedStateFile::Corrupt { .. } => SyncState::default(),
+        LoadedStateFile::UpdateRequired => return Err(anyhow::Error::new(UpdateRequired)),
+    };
+    if !update(&mut state)? {
+        return Ok(None);
     }
-    anyhow::bail!("another Zed process kept changing the settings sync state, try again")
+    state.format_version = SYNC_STATE_FORMAT_VERSION;
+    write_state_file_locked(fs, state_file_path, &state).await?;
+    Ok(Some(state))
 }
 
-fn base_from_remote(remote: &SyncedSettings) -> SyncBase {
-    SyncBase {
-        document_id: remote.document_id.clone(),
-        server_version: remote.version,
-        schema_epoch: remote.schema_epoch,
-        doc: remote.doc.clone(),
-    }
+fn base_after_push(base: &PathMap, local_view: &PathMap, uploaded: &PathMap) -> PathMap {
+    let mut rebased = base.clone();
+    rebased.retain(|path, _| local_view.contains_key(path) || uploaded.contains_key(path));
+    rebased.extend(
+        uploaded
+            .iter()
+            .filter(|(path, value)| local_view.get(*path) == Some(*value))
+            .map(|(path, value)| (path.clone(), value.clone())),
+    );
+    rebased
 }
 
-fn migrate_remote(
-    strategy: &dyn SyncStrategy,
+async fn migrate_doc_in_background(
+    strategy: &Arc<dyn SyncStrategy>,
+    doc: Value,
+    cx: &AsyncApp,
+) -> Result<Value> {
+    let strategy = strategy.clone();
+    cx.background_spawn(async move { strategy.migrate_doc(&doc) })
+        .await
+        .context("migrating a synced settings document")
+}
+
+async fn migrate_remote(
+    strategy: &Arc<dyn SyncStrategy>,
     mut remote: SyncedSettings,
-) -> Result<SyncedSettings> {
-    if remote.schema_epoch < strategy.schema_epoch() {
-        remote.doc = strategy
-            .migrate_doc(&remote.doc)
-            .context("migrating the synced settings document")?;
+    exclusions: &ExclusionSet,
+    cx: &AsyncApp,
+) -> Result<(SyncedSettings, bool)> {
+    let (had_excluded, migrated_changed, migrated_doc) = cx
+        .background_spawn({
+            let strategy = strategy.clone();
+            let doc = remote.doc.clone();
+            let exclusions = exclusions.clone();
+            async move {
+                let raw_paths = strategy.flatten(&doc);
+                let mut stripped_paths = raw_paths.clone();
+                exclusions.strip_remote(&mut stripped_paths);
+                let had_excluded = stripped_paths != raw_paths;
+                let stripped = strategy.strip_doc_for_migration(&doc, &exclusions);
+                let migrated = strategy.migrate_doc(&stripped)?;
+                let migrated_changed = migrated != stripped;
+                anyhow::Ok((had_excluded, migrated_changed, migrated))
+            }
+        })
+        .await
+        .context("migrating a synced settings document")?;
+    if migrated_changed {
+        remote.doc = migrated_doc;
+        remote.schema_epoch = strategy.schema_epoch();
     }
-    Ok(remote)
+    Ok((remote, had_excluded))
 }
 
-fn conflict_author(remote: &SyncedSettings, path: &SyncPath) -> Option<String> {
+async fn wait_before_next_attempt(attempts: &mut usize, cx: &AsyncApp) -> Result<()> {
+    *attempts += 1;
+    if *attempts >= MAX_PUSH_ATTEMPTS {
+        return Err(anyhow::Error::new(RepeatedConflicts));
+    }
+    cx.background_executor()
+        .timer(PUSH_RETRY_BACKOFF * *attempts as u32 + push_retry_jitter())
+        .await;
+    Ok(())
+}
+
+fn push_retry_jitter() -> Duration {
+    Duration::from_millis(rand::rng().random_range(0..=PUSH_RETRY_MAX_JITTER_MILLIS))
+}
+
+fn is_transient_failure(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<ClientApiError>() {
+        Some(ClientApiError::ConnectionFailed { .. } | ClientApiError::InvalidResponse(_)) => true,
+        Some(ClientApiError::ServerError { status, .. }) => {
+            status.is_server_error()
+                || *status == StatusCode::TOO_MANY_REQUESTS
+                || *status == StatusCode::REQUEST_TIMEOUT
+        }
+        _ => false,
+    }
+}
+
+fn is_definitive_non_commit_error(error: &anyhow::Error) -> bool {
+    if error.is::<SyncNotImplementedError>() {
+        return true;
+    }
+    match error.downcast_ref::<ClientApiError>() {
+        Some(
+            ClientApiError::Unauthorized
+            | ClientApiError::NotSignedIn
+            | ClientApiError::RequestBuildFailed(_),
+        ) => true,
+        Some(ClientApiError::ServerError { status, .. }) => {
+            status.is_client_error() && *status != StatusCode::REQUEST_TIMEOUT
+        }
+        _ => false,
+    }
+}
+
+fn conflict_author<'a>(remote: &'a SyncedSettings, path: &SyncPath) -> &'a str {
     let pointer = path.to_string();
     let descendant_prefix = format!("{pointer}/");
-    remote
+    let descendants = remote
         .provenance
-        .iter()
-        .filter(|(provenance_path, _)| {
-            **provenance_path == pointer || provenance_path.starts_with(&descendant_prefix)
+        .range::<str, _>((
+            Bound::Included(descendant_prefix.as_str()),
+            Bound::Unbounded,
+        ))
+        .take_while(|(provenance_path, _)| provenance_path.starts_with(&descendant_prefix))
+        .map(|(_, provenance)| provenance);
+    let newest_at_or_below = remote
+        .provenance
+        .get(&pointer)
+        .into_iter()
+        .chain(descendants)
+        .max_by_key(|provenance| provenance.version);
+    let nearest_ancestor = || {
+        let mut ancestor = pointer.as_str();
+        while let Some((parent, _)) = ancestor.rsplit_once('/') {
+            if let Some(provenance) = remote.provenance.get(parent) {
+                return Some(provenance);
+            }
+            ancestor = parent;
+        }
+        None
+    };
+    newest_at_or_below
+        .or_else(nearest_ancestor)
+        .map_or(&remote.updated_by_system_id, |provenance| {
+            &provenance.system_id
         })
-        .max_by_key(|(_, provenance)| provenance.version)
-        .and_then(|(_, provenance)| provenance.system_id.clone())
-        .or_else(|| remote.updated_by_system_id.clone())
 }
 
 fn parse_local_document(text: &str) -> Result<Value> {
-    let doc = if text.trim().is_empty() {
-        Value::Object(serde_json::Map::new())
-    } else {
-        parse_json_with_comments::<Value>(text).context("settings file failed to parse")?
-    };
+    let doc = parse_json_with_comments::<Value>(text).context("settings file failed to parse")?;
     anyhow::ensure!(doc.is_object(), "settings file root is not an object");
     Ok(doc)
 }
 
-async fn resolve_document_path(fs: &dyn Fs, path: &Path) -> PathBuf {
-    if fs.is_file(path).await
-        && let Ok(resolved_path) = fs.canonicalize(path).await
-    {
-        resolved_path
-    } else {
-        path.to_path_buf()
-    }
+fn syncing_account(server: &dyn SettingsSyncServer, cx: &App) -> Option<u32> {
+    let device_syncs =
+        sync_enabled(cx) && cx.has_flag::<SettingsSyncFeatureFlag>() && server.is_ready();
+    server.account_id().filter(|_| device_syncs)
 }
 
-fn exclusions_for<'a>(
-    strategy: &dyn SyncStrategy,
-    docs: impl IntoIterator<Item = &'a Value>,
-) -> ExclusionSet {
-    let docs = docs.into_iter().collect::<Vec<_>>();
-    let mut exclusions = strategy.built_in_exclusions();
-    exclusions.extend(strategy.user_exclusions(&docs));
-    exclusions
-}
-
-fn cycle_exclusions(
+fn cycle_views(
     strategy: &dyn SyncStrategy,
     base: Option<&PathMap>,
+    base_server_version: Option<u64>,
     local: &PathMap,
     remote: &PathMap,
-) -> ExclusionSet {
-    let lists = unflatten(&merged_exclusion_lists(base, local, remote));
-    exclusions_for(strategy, [&lists])
+    remote_meta: Option<&SyncedSettings>,
+    remote_migrated: bool,
+) -> CycleViews {
+    let mut exclusions = strategy.built_in_exclusions();
+    if let Some(exclusion_list) = merged_exclusion_list(base, local, remote) {
+        exclusions.extend_from_list(&exclusion_list);
+    }
+    let stripped = |paths: &PathMap| {
+        let mut paths = paths.clone();
+        exclusions.strip_remote(&mut paths);
+        paths
+    };
+    let remote = stripped(remote);
+    let mut base = base.map(stripped);
+    if let (Some(base_stripped), Some(base_server_version), Some(remote_meta)) =
+        (base.as_mut(), base_server_version, remote_meta)
+        && remote_meta.last_redaction_version > base_server_version
+        && has_missing_base_leaf(base_stripped, &remote)
+    {
+        let empty_provenance = BTreeMap::new();
+        let provenance = if remote_migrated {
+            &empty_provenance
+        } else {
+            &remote_meta.provenance
+        };
+        let ambiguous =
+            (remote_migrated || remote_meta.tombstone_floor_version > base_server_version) && {
+                let mut local_stripped = local.clone();
+                exclusions.strip(&mut local_stripped);
+                has_ambiguous_missing_base_leaf(
+                    base_stripped,
+                    &remote,
+                    &local_stripped,
+                    provenance,
+                    base_server_version,
+                )
+            };
+        if ambiguous {
+            base = None;
+        } else {
+            *base_stripped =
+                strip_redacted_from_base(base_stripped, &remote, provenance, base_server_version);
+        }
+    }
+    let synced_paths = remote
+        .keys()
+        .filter(|path| base.as_ref().is_none_or(|base| base.contains_key(*path)));
+    CycleViews {
+        local: exclusions.local_view(local, synced_paths),
+        remote,
+        base,
+        exclusions,
+    }
 }
 
-async fn push_inputs_unchanged(
-    engine: &WeakEntity<SettingsSyncEngine>,
-    cx: &AsyncApp,
-    fs: &dyn Fs,
-    document_path: &Path,
-    local_text: &str,
-    generation: u64,
-) -> Result<bool> {
-    let inputs_valid = |cx: &AsyncApp| {
-        engine.read_with(cx, |engine, cx| {
-            engine.fence_holds(generation) && !engine.paused && sync_enabled(cx)
-        })
+fn first_sync_merge(
+    local: &PathMap,
+    remote: &PathMap,
+    choice: FirstSyncChoice,
+    merge_without_base: impl FnOnce(&PathMap, &PathMap) -> ThreeWayMerge,
+) -> ThreeWayMerge {
+    let replaced_with = match choice {
+        FirstSyncChoice::ReplaceRemote => local,
+        FirstSyncChoice::ReplaceLocal => remote,
+        FirstSyncChoice::Merge => return merge_without_base(local, remote),
     };
-    if !inputs_valid(cx)? {
-        return Ok(false);
+    let mut merged = replaced_with.clone();
+    union_exclusion_list(&mut merged, local, remote);
+    ThreeWayMerge {
+        merged,
+        conflicts: Vec::new(),
     }
-    let text_on_disk = fs.load(document_path).await.unwrap_or_default();
-    Ok(text_on_disk == local_text && inputs_valid(cx)?)
 }
 
 fn set_pending_decision(
@@ -1918,7 +3544,10 @@ fn set_pending_decision(
 
 fn same_decision_context(left: &PendingDecision, right: &PendingDecision) -> bool {
     match (left, right) {
-        (PendingDecision::Consent, PendingDecision::Consent) => true,
+        (
+            PendingDecision::Consent { account_id: left },
+            PendingDecision::Consent { account_id: right },
+        ) => left == right,
         (
             PendingDecision::JoinGroup {
                 account_id: left, ..
@@ -1934,42 +3563,6 @@ fn same_decision_context(left: &PendingDecision, right: &PendingDecision) -> boo
     }
 }
 
-async fn store_state(
-    engine: &WeakEntity<SettingsSyncEngine>,
-    cx: &mut AsyncApp,
-    fs: &dyn Fs,
-    state_file_path: &Path,
-    state: SyncState,
-    state_before_sync: &StateSnapshot,
-    generation: u64,
-) -> Result<()> {
-    let state_write_lock = engine.read_with(cx, |engine, _| engine.state_write_lock.clone())?;
-    let _state_write_guard = state_write_lock.lock().await;
-    if engine.read_with(cx, |engine, _| engine.state_generation)? != generation {
-        log::info!("settings sync: sync state was reset mid-cycle, discarding the cycle's state");
-        return Ok(());
-    }
-    if state != state_before_sync.state
-        && !persist_state(fs, state_file_path, Some(&state_before_sync.text), &state)
-            .await
-            .context("persisting sync state")?
-    {
-        log::info!(
-            "settings sync: another Zed process changed the sync state mid-cycle, rescheduling"
-        );
-        return engine.update(cx, |engine, cx| engine.schedule_sync(cx));
-    }
-    engine.update(cx, |engine, _| {
-        if engine.state_generation == generation {
-            engine.state = Some(state);
-        }
-    })
-}
-
-fn sync_still_enabled(engine: &WeakEntity<SettingsSyncEngine>, cx: &AsyncApp) -> Result<bool> {
-    engine.read_with(cx, |engine, cx| sync_enabled(cx) && !engine.paused)
-}
-
 fn pre_apply_backup_file_name(slot: usize) -> String {
     if slot == 0 {
         "settings_pre_apply_backup.json".to_string()
@@ -1978,65 +3571,191 @@ fn pre_apply_backup_file_name(slot: usize) -> String {
     }
 }
 
-async fn write_pre_apply_backup(fs: &dyn Fs, state_file_path: &Path, settings_text: &str) {
-    let Some(parent) = state_file_path.parent() else {
-        return;
-    };
-    if let Err(error) = fs.create_dir(parent).await {
-        log::warn!("settings sync: failed to create the backup directory: {error:#}");
-        return;
-    }
-    for slot in (1..PRE_APPLY_BACKUP_SLOTS).rev() {
-        let source = parent.join(pre_apply_backup_file_name(slot - 1));
-        let target = parent.join(pre_apply_backup_file_name(slot));
-        if fs.is_file(&source).await
-            && let Err(error) = fs
-                .rename(
-                    &source,
-                    &target,
-                    RenameOptions {
-                        overwrite: true,
-                        ..RenameOptions::default()
-                    },
-                )
-                .await
-        {
-            log::warn!("settings sync: failed to rotate a pre-apply backup: {error:#}");
+async fn rollback_pending_apply_locked(
+    engine: &WeakEntity<SettingsSyncEngine>,
+    cx: &mut AsyncApp,
+    fs: &dyn Fs,
+    state_file_path: &Path,
+    still_valid: &impl Fn(&SettingsSyncEngine, &App) -> bool,
+    mut staged_state: SyncState,
+    reason: &str,
+) -> Option<(SyncState, String)> {
+    staged_state.pending_apply = None;
+    match write_state_file_locked(fs, state_file_path, &staged_state).await {
+        Ok(rolled_back_text) => {
+            engine
+                .update(cx, |engine, cx| {
+                    if still_valid(engine, cx) {
+                        engine.state = Some(staged_state.clone());
+                    }
+                })
+                .ok();
+            Some((staged_state, rolled_back_text))
         }
-    }
-    if let Err(error) = fs
-        .atomic_write(
-            parent.join(pre_apply_backup_file_name(0)),
-            settings_text.to_string(),
-        )
-        .await
-    {
-        log::warn!("settings sync: failed to write the pre-apply backup: {error:#}");
+        Err(rollback_error) => {
+            log::warn!(
+                "settings sync: failed to roll back pending apply after {reason}: {rollback_error:#}"
+            );
+            None
+        }
     }
 }
 
-async fn persist_state(
-    fs: &dyn Fs,
-    state_file_path: &Path,
-    expected_text: Option<&str>,
-    state: &SyncState,
-) -> Result<bool> {
-    if let Some(parent) = state_file_path.parent() {
-        fs.create_dir(parent).await?;
+fn build_restored_target(
+    revision: SyncedSettingsRevision,
+    strategy: &dyn SyncStrategy,
+    local_full: &PathMap,
+    exclusions: &ExclusionSet,
+) -> Result<PathMap> {
+    anyhow::ensure!(
+        revision.schema_epoch <= strategy.schema_epoch(),
+        "version {} was saved by a newer version of Zed, update Zed to restore it",
+        revision.version
+    );
+    let not_object = format!(
+        "version {} is not a settings document, not restoring it",
+        revision.version
+    );
+    let invalid = format!(
+        "version {} is not valid, not restoring it",
+        revision.version
+    );
+    validate_synced_doc(&revision.doc, None, &not_object, &invalid)?;
+    let doc = if revision.schema_epoch < strategy.schema_epoch() {
+        let mut pre_migration_exclusions = exclusions.clone();
+        pre_migration_exclusions.extend_from_doc(&revision.doc);
+        let stripped = strategy.strip_doc_for_migration(&revision.doc, &pre_migration_exclusions);
+        strategy.migrate_doc(&stripped)?
+    } else {
+        revision.doc
+    };
+    validate_synced_doc(&doc, Some(strategy), &not_object, &invalid)?;
+    let mut exclusions = exclusions.clone();
+    exclusions.extend_from_doc(&doc);
+    let mut revision_paths = strategy.flatten(&doc);
+    exclusions.strip_remote(&mut revision_paths);
+    let (mut target, dropped) = exclusions.restore_reporting_drops(local_full, &revision_paths);
+    if let Some(path) = dropped.first() {
+        anyhow::bail!(
+            "version {} replaces or removes {path}, which holds settings excluded on this device, not restoring it",
+            revision.version
+        );
     }
-    let text = serde_json::to_string_pretty(state)?;
-    match expected_text {
-        Some(expected_text) => {
-            fs.atomic_write_if_unchanged(
-                state_file_path.to_path_buf(),
-                expected_text.to_string(),
-                text,
-            )
-            .await
+    union_exclusion_list(&mut target, local_full, &revision_paths);
+    Ok(target)
+}
+
+fn ensure_supported_base_epoch(state: &SyncState, schema_epoch: u64) -> Result<()> {
+    if state
+        .base
+        .as_ref()
+        .is_some_and(|base| base.schema_epoch > schema_epoch)
+    {
+        return Err(anyhow::Error::new(UpdateRequired));
+    }
+    Ok(())
+}
+
+fn validate_remote_doc(doc: &Value, strategy_for_partial: Option<&dyn SyncStrategy>) -> Result<()> {
+    validate_synced_doc(
+        doc,
+        strategy_for_partial,
+        "the cloud copy of the settings is not a settings document, not syncing",
+        "the cloud copy of the settings is not valid, erase it to sync again",
+    )
+}
+
+fn validate_synced_doc(
+    doc: &Value,
+    strategy_for_partial: Option<&dyn SyncStrategy>,
+    not_object_error: &str,
+    invalid_prefix: &str,
+) -> Result<()> {
+    anyhow::ensure!(doc.is_object(), "{not_object_error}");
+    let problem = invalid_exclusion_list(doc)
+        .or_else(|| strategy_for_partial.and_then(|strategy| strategy.partial_exclusion(doc)));
+    if let Some(problem) = problem {
+        anyhow::bail!("{invalid_prefix}: {problem}");
+    }
+    Ok(())
+}
+
+fn build_reverted_target(
+    conflicts: Vec<Conflict>,
+    local_full: &PathMap,
+    exclusions: &ExclusionSet,
+) -> Result<PathMap> {
+    let kept_values = conflicts
+        .iter()
+        .filter_map(|conflict| Some((conflict.path.clone(), conflict.remote.clone()?)))
+        .collect::<PathMap>();
+    let synced_local = exclusions.local_view(local_full, kept_values.keys());
+    for conflict in &conflicts {
+        let current = value_under(&synced_local, &conflict.path);
+        anyhow::ensure!(
+            current != conflict.local,
+            "the cloud value of {} is not applied on this device yet, not reverting it",
+            conflict.path
+        );
+        anyhow::ensure!(
+            current == conflict.remote,
+            "{} changed since the conflict, not reverting it",
+            conflict.path
+        );
+    }
+    let has_excluded = |path: &SyncPath, value: &Value| {
+        exclusions.is_excluded(path) || exclusions.excluded_parts(path, value).is_some()
+    };
+    let mut target = local_full.clone();
+    let mut excluded_source = local_full.clone();
+    for conflict in conflicts {
+        let overlaps =
+            |path: &SyncPath| path.starts_with(&conflict.path) || conflict.path.starts_with(path);
+        target.retain(|path, _| !overlaps(path));
+        let local_was_deleted = conflict.local.is_none();
+        if let Some(value) = conflict.local {
+            target.insert(conflict.path.clone(), value);
         }
-        None => {
-            fs.atomic_write(state_file_path.to_path_buf(), text).await?;
-            Ok(true)
+        let local_has_excluded_overlap = local_full
+            .iter()
+            .any(|(path, value)| overlaps(path) && has_excluded(path, value));
+        let excluded = if !local_has_excluded_overlap {
+            conflict
+                .local_unredacted
+                .filter(|unredacted| has_excluded(&conflict.path, unredacted))
+        } else if local_was_deleted
+            && conflict
+                .local_unredacted
+                .as_ref()
+                .is_some_and(|unredacted| {
+                    exclusions.redact_entry(&conflict.path, &mut unredacted.clone())
+                })
+        {
+            local_full
+                .get(&conflict.path)
+                .and_then(|current| exclusions.excluded_parts(&conflict.path, current))
+        } else {
+            None
+        };
+        if let Some(value) = excluded {
+            excluded_source.retain(|path, _| !overlaps(path));
+            excluded_source.insert(conflict.path.clone(), value);
         }
+    }
+    exclusions.strip(&mut target);
+    let (restored, dropped) = exclusions.restore_reporting_drops(&excluded_source, &target);
+    if let Some(path) = dropped.first() {
+        anyhow::bail!(
+            "reverting replaces or removes {path}, which holds settings excluded on this device, not reverting"
+        );
+    }
+    Ok(restored)
+}
+
+fn state_write_lock_path(state_file_path: &Path) -> PathBuf {
+    if state_file_path.parent() == Some(paths::settings_sync_dir().as_path()) {
+        settings_write_lock_path()
+    } else {
+        state_file_path.with_file_name("write.lock")
     }
 }
