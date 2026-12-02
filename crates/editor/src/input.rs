@@ -766,12 +766,17 @@ impl Editor {
                 this.edit_with_autoindent(auto_indent_edits, cx);
             }
 
+            let newest_selection_id = this.selections.newest_anchor().id;
+            let mut extra_newline_inserted_for_newest = false;
             let buffer = this.buffer.read(cx).snapshot(cx);
             let new_selections = selection_info
                 .into_iter()
                 .map(|(extra_newline_inserted, new_selection)| {
                     let mut cursor = new_selection.end.to_point(&buffer);
                     if extra_newline_inserted {
+                        if new_selection.id == newest_selection_id {
+                            extra_newline_inserted_for_newest = true;
+                        }
                         cursor.row -= 1;
                         cursor.column = buffer.line_len(MultiBufferRow(cursor.row));
                     }
@@ -787,7 +792,9 @@ impl Editor {
                 window,
                 cx,
             );
-            if let Some(task) = this.trigger_on_type_formatting("\n".to_owned(), cx) {
+            if !extra_newline_inserted_for_newest
+                && let Some(task) = this.trigger_on_type_formatting("\n".to_owned(), cx)
+            {
                 task.detach_and_log_err(cx);
             }
         });

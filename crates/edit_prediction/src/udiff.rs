@@ -385,12 +385,15 @@ fn resolve_hunk_edits_in_buffer(
             edits_within_hunk
                 .into_iter()
                 .map(move |(inner_range, inner_text)| {
-                    (
-                        buffer.anchor_after(context_offset + edit.range.start + inner_range.start)
-                            ..buffer
-                                .anchor_before(context_offset + edit.range.start + inner_range.end),
-                        inner_text,
-                    )
+                    let start = context_offset + edit.range.start + inner_range.start;
+                    let end = context_offset + edit.range.start + inner_range.end;
+                    let anchor_range = if inner_range.is_empty() {
+                        let anchor = buffer.anchor_after(start);
+                        anchor..anchor
+                    } else {
+                        buffer.anchor_after(start)..buffer.anchor_before(end)
+                    };
+                    (anchor_range, inner_text)
                 })
         })
         .collect())

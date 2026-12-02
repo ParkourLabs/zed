@@ -29558,7 +29558,7 @@ async fn test_on_type_formatting_after_newline_uses_autoindented_position(cx: &m
         )
         .await;
 
-        cx.set_state("function foo() {ˇ}\n");
+        cx.set_state("function foo() {ˇ\n}\n");
         if async_autoindent {
             cx.update_buffer(|buffer, _| buffer.set_sync_parse_timeout(None));
         }
@@ -29581,6 +29581,104 @@ async fn test_on_type_formatting_after_newline_uses_autoindented_position(cx: &m
         cx.assert_editor_state("function foo() {\n    ˇ\nend\n}\n");
         assert!(request.next().await.is_some());
     }
+}
+
+#[gpui::test]
+async fn test_on_type_formatting_not_triggered_on_bracket_pair_newline(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    for async_autoindent in [false, true] {
+        let language = Language::new(
+            LanguageConfig {
+                name: LanguageName::new_static("Typescript"),
+                matcher: Arc::new(LanguageMatcher {
+                    path_suffixes: vec![SharedString::new_static("ts")],
+                    ..LanguageMatcher::default()
+                }),
+                brackets: language::BracketPairConfig {
+                    pairs: vec![language::BracketPair {
+                        start: String::from("("),
+                        end: String::from(")"),
+                        close: true,
+                        surround: true,
+                        newline: true,
+                    }],
+                    disabled_scopes_by_bracket_ix: Vec::new(),
+                },
+                ..LanguageConfig::default()
+            },
+            Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
+        )
+        .with_queries(LanguageQueries {
+            brackets: Some(Cow::from(r#"("(" @open ")" @close)"#)),
+            indents: Some(Cow::from(r#"(_ "(" ")" @end) @indent"#)),
+            ..LanguageQueries::default()
+        })
+        .unwrap();
+        let mut cx = EditorLspTestContext::new(
+            language,
+            lsp::ServerCapabilities {
+                document_on_type_formatting_provider: Some(lsp::DocumentOnTypeFormattingOptions {
+                    first_trigger_character: String::from("}"),
+                    more_trigger_character: Some(vec![String::from(";"), String::from("\n")]),
+                }),
+                ..lsp::ServerCapabilities::default()
+            },
+            cx,
+        )
+        .await;
+
+        cx.set_state("        var payslip = OrderPayslip(ˇ)\n");
+        if async_autoindent {
+            cx.update_buffer(|buffer, _| buffer.set_sync_parse_timeout(None));
+        }
+
+        let mut request =
+            cx.set_request_handler::<lsp::request::OnTypeFormatting, _, _>(|_, _, _| async move {
+                panic!("onTypeFormatting should not run on bracket-pair newline expansion");
+            });
+
+        cx.update_editor(|editor, window, cx| editor.newline(&Newline, window, cx));
+        cx.run_until_parked();
+
+        cx.assert_editor_state("        var payslip = OrderPayslip(\n            ˇ\n        )\n");
+        assert!(request.try_recv().is_err());
+    }
+}
+
+#[gpui::test]
+async fn test_on_type_formatting_multiline_whitespace_strip_keeps_cursor_on_line(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |_| {});
+
+    let mut cx = EditorLspTestContext::new_typescript(
+        lsp::ServerCapabilities {
+            document_on_type_formatting_provider: Some(lsp::DocumentOnTypeFormattingOptions {
+                first_trigger_character: String::from("}"),
+                more_trigger_character: Some(vec![String::from(";"), String::from("\n")]),
+            }),
+            ..lsp::ServerCapabilities::default()
+        },
+        cx,
+    )
+    .await;
+
+    cx.set_state("        var payslip = OrderPayslip(\n            a,ˇ\n        )\n");
+
+    let mut request =
+        cx.set_request_handler::<lsp::request::OnTypeFormatting, _, _>(|_, params, _| async move {
+            assert_eq!(params.ch, "\n");
+            Ok(Some(vec![lsp::TextEdit {
+                range: lsp::Range::new(lsp::Position::new(1, 14), lsp::Position::new(3, 8)),
+                new_text: String::from("\n\n        "),
+            }]))
+        });
+
+    cx.update_editor(|editor, window, cx| editor.newline(&Newline, window, cx));
+    cx.run_until_parked();
+
+    cx.assert_editor_state("        var payslip = OrderPayslip(\n            a,\nˇ\n        )\n");
+    assert!(request.next().await.is_some());
 }
 
 #[gpui::test]

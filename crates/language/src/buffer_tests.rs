@@ -748,6 +748,37 @@ async fn test_apply_diff(cx: &mut TestAppContext) {
             .collect::<Vec<_>>();
         assert_eq!(actual_offsets, offsets);
     });
+
+    let (text, offsets) = marked_text_offsets("foo\n fˇoˇo\nfoo\n");
+    let buffer = cx.new(|cx| Buffer::local(text, cx));
+    let anchors = buffer.update(cx, |buffer, _| {
+        vec![
+            buffer.anchor_after(offsets[0]),
+            buffer.anchor_before(offsets[0]),
+            buffer.anchor_after(offsets[1]),
+        ]
+    });
+
+    let (expected_text, expected_offsets) = marked_text_offsets("foo \nfˇoˇo \nfoo \n");
+    let diff = buffer
+        .update(cx, |buffer, cx| buffer.diff(expected_text.clone(), cx))
+        .await;
+    buffer.update(cx, |buffer, cx| {
+        buffer.apply_diff(diff, cx).unwrap();
+        assert_eq!(buffer.text(), expected_text);
+        let actual_offsets = anchors
+            .iter()
+            .map(|anchor| anchor.to_offset(buffer))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual_offsets,
+            vec![
+                expected_offsets[0],
+                expected_offsets[0],
+                expected_offsets[1]
+            ]
+        );
+    });
 }
 
 #[gpui::test(iterations = 10)]

@@ -3752,11 +3752,14 @@ impl LocalLspStore {
                     let old_text = snapshot.text_for_range(range).collect::<String>();
                     let range_edits = language::text_diff(old_text.as_str(), &new_text);
                     edits.extend(range_edits.into_iter().map(|(range, replacement)| {
-                        (
+                        let anchor_range = if range.is_empty() {
+                            let anchor = snapshot.anchor_after(offset + range.start);
+                            anchor..anchor
+                        } else {
                             snapshot.anchor_after(offset + range.start)
-                                ..snapshot.anchor_before(offset + range.end),
-                            replacement,
-                        )
+                                ..snapshot.anchor_before(offset + range.end)
+                        };
+                        (anchor_range, replacement)
                     }));
                 } else if range.end == range.start {
                     let anchor = snapshot.anchor_after(range.start);

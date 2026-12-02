@@ -8398,7 +8398,13 @@ impl AcpThread {
                     text_diff(old_text.as_str(), &content)
                         .into_iter()
                         .map(|(range, replacement)| {
-                            (snapshot.anchor_range_inside(range), replacement)
+                            let anchor_range = if range.is_empty() {
+                                let anchor = snapshot.anchor_after(range.start);
+                                anchor..anchor
+                            } else {
+                                snapshot.anchor_range_inside(range)
+                            };
+                            (anchor_range, replacement)
                         })
                         .collect::<Vec<_>>()
                 })

@@ -288,12 +288,14 @@ pub fn text_diff_with_options(
                     old_offset + old_byte_range.start..old_offset + old_byte_range.end;
                 let new_byte_range =
                     new_offset + new_byte_range.start..new_offset + new_byte_range.end;
-                let replacement_text = if new_byte_range.is_empty() {
-                    empty.clone()
-                } else {
-                    new_text[new_byte_range].into()
-                };
-                edits.push((old_byte_range, replacement_text));
+                push_trimmed_edit(
+                    &mut edits,
+                    old_text,
+                    new_text,
+                    old_byte_range,
+                    new_byte_range,
+                    &empty,
+                );
             });
         } else {
             let replacement_text = if new_byte_range.is_empty() {
@@ -417,6 +419,69 @@ fn token_len(input: &InternedInput<&str>, tokens: &[Token]) -> usize {
         .sum()
 }
 
+fn push_trimmed_edit(
+    edits: &mut Vec<(Range<usize>, Arc<str>)>,
+    old_text: &str,
+    new_text: &str,
+    old_byte_range: Range<usize>,
+    new_byte_range: Range<usize>,
+    empty: &Arc<str>,
+) {
+    let (prefix, suffix) = trim_common_whitespace(
+        &old_text[old_byte_range.clone()],
+        &new_text[new_byte_range.clone()],
+    );
+    let old_byte_range = old_byte_range.start + prefix..old_byte_range.end - suffix;
+    let new_byte_range = new_byte_range.start + prefix..new_byte_range.end - suffix;
+    if old_byte_range.is_empty() && new_byte_range.is_empty() {
+        return;
+    }
+    let replacement_text = if new_byte_range.is_empty() {
+        empty.clone()
+    } else {
+        Arc::from(&new_text[new_byte_range])
+    };
+    edits.push((old_byte_range, replacement_text));
+}
+
+fn trim_common_whitespace(old: &str, new: &str) -> (usize, usize) {
+    let mut prefix = 0;
+    for (old_char, new_char) in old.chars().zip(new.chars()) {
+        if old_char == new_char && old_char.is_whitespace() {
+            prefix += old_char.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if prefix > 0
+        && old.as_bytes()[prefix - 1] == b'\r'
+        && (old.as_bytes().get(prefix) == Some(&b'\n')
+            || new.as_bytes().get(prefix) == Some(&b'\n'))
+    {
+        prefix -= 1;
+    }
+
+    let old_rem = &old[prefix..];
+    let new_rem = &new[prefix..];
+    let mut suffix = 0;
+    for (old_char, new_char) in old_rem.chars().rev().zip(new_rem.chars().rev()) {
+        if old_char == new_char && old_char.is_whitespace() {
+            suffix += old_char.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if suffix > 0
+        && old_rem.as_bytes()[old_rem.len() - suffix] == b'\n'
+        && ((old_rem.len() > suffix && old_rem.as_bytes()[old_rem.len() - suffix - 1] == b'\r')
+            || (new_rem.len() > suffix && new_rem.as_bytes()[new_rem.len() - suffix - 1] == b'\r'))
+    {
+        suffix -= 1;
+    }
+
+    (prefix, suffix)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,6 +542,46 @@ mod tests {
                 (49..49, "ELEVEN\n".into())
             ]
         );
+
+        let old_text = "\n            \n        ";
+        let new_text = "\n\n        ";
+        assert_eq!(text_diff(old_text, new_text), [(1..13, Arc::from(""))]);
+
+        let old_text = "            \r\n";
+        let new_text = "\r\n";
+        assert_eq!(text_diff(old_text, new_text), [(0..12, Arc::from(""))]);
+
+        let coarse_options = DiffOptions {
+            max_word_diff_len: 0,
+            max_word_diff_line_count: 0,
+            ..DiffOptions::default()
+        };
+        assert_eq!(
+            text_diff_with_options("  a b c d", "  a b\n  c d", coarse_options),
+            [(0..9, Arc::from("  a b\n  c d"))]
+        );
+    }
+
+    #[test]
+    fn test_text_diff_crlf_applied_to_buffer_does_not_add_blank_lines() {
+        for (initial, incoming, expected) in [
+            ("a\n", "a\r\n", "a\n"),
+            ("a\nb\n", "a one\r\nb two\r\n", "a one\nb two\n"),
+            (
+                "1\n2\n3\n4\n5\n6\n7\n8\n",
+                "1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n",
+                "1\n2\n3\n4\n5\n6\n7\n8\n",
+            ),
+        ] {
+            let mut buffer = text::Buffer::new(
+                text::ReplicaId::LOCAL,
+                text::BufferId::new(1).unwrap(),
+                initial,
+            );
+            let edits = text_diff(&buffer.text(), incoming);
+            buffer.edit(edits);
+            assert_eq!(buffer.text(), expected);
+        }
     }
 
     #[test]

@@ -7282,6 +7282,54 @@ async fn test_edits_from_lsp_with_replacement_followed_by_adjacent_insertion(
 }
 
 #[gpui::test]
+async fn test_edits_from_lsp_multiline_insertion_does_not_delete_intervening_input(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({
+            "a.rs": "a\nb"
+        }),
+    )
+    .await;
+
+    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+    let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/dir/a.rs"), cx)
+        })
+        .await
+        .unwrap();
+
+    let edits_task = lsp_store.update(cx, |lsp_store, cx| {
+        lsp_store.as_local_mut().unwrap().edits_from_lsp(
+            &buffer,
+            [lsp::TextEdit {
+                range: lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(1, 1)),
+                new_text: String::from("a \nb"),
+            }],
+            LanguageServerId(0),
+            None,
+            cx,
+        )
+    });
+
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(1..1, "x")], None, cx);
+    });
+
+    let edits = edits_task.await.unwrap();
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit(edits, None, cx);
+        assert_eq!(buffer.text(), "ax \nb");
+    });
+}
+
+#[gpui::test]
 async fn test_invalid_edits_from_lsp2(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 
