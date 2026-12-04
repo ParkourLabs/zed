@@ -7597,6 +7597,13 @@ impl Window {
         self.platform_window.minimize();
     }
 
+    /// Hide the window without destroying it, keeping all state. Show it again with
+    /// [`Window::activate_window`]. Useful for windows that must appear instantly (launchers,
+    /// panels). Not every platform can hide windows; there it stays visible.
+    pub fn hide_window(&self) {
+        self.platform_window.hide();
+    }
+
     /// Toggle full screen status on the current window at the platform level.
     pub fn toggle_fullscreen(&self) {
         self.platform_window.toggle_fullscreen();

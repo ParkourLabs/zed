@@ -2073,6 +2073,21 @@ impl PlatformWindow for MacWindow {
             .detach();
     }
 
+    fn hide(&self) {
+        let this = self.0.lock();
+        let window = this.native_window;
+        let closed = this.closed.clone();
+        // Deferred like `activate`: ordering a window out calls back into GPUI synchronously,
+        // which would re-enter the App while it's borrowed.
+        this.foreground_executor
+            .spawn(async move {
+                if_window_not_closed(closed, || unsafe {
+                    let _: () = msg_send![window, orderOut: ptr::null_mut::<AnyObject>()];
+                });
+            })
+            .detach();
+    }
+
     fn minimize(&self) {
         let window = self.0.lock().native_window;
         unsafe {
