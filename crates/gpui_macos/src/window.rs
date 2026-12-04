@@ -2627,9 +2627,14 @@ impl PlatformWindow for MacWindow {
         };
         let action_handler = A11yActionHandler(callbacks.action);
 
+        // Attach to GPUI's own view, not the window's content view: GPUI's view is a subview
+        // of the content view (so native views can sit beside it) and it is the first
+        // responder. AppKit asks the first responder for `accessibilityFocusedUIElement`, so
+        // with the adapter on the content view assistive technology never saw GPUI's focus
+        // (VoiceOver stayed on the window instead of following the focused element).
         let adapter = unsafe {
-            accesskit_macos::SubclassingAdapter::for_window(
-                lock.native_window as *mut c_void,
+            accesskit_macos::SubclassingAdapter::new(
+                lock.native_view.as_ptr() as *mut c_void,
                 activation_handler,
                 action_handler,
             )
