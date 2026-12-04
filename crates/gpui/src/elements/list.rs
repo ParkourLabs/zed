@@ -498,6 +498,31 @@ impl ListState {
         old_range: Range<usize>,
         focus_handles: impl IntoIterator<Item = Option<FocusHandle>>,
     ) {
+        self.splice_items(old_range, focus_handles, None)
+    }
+
+    /// Like [`Self::splice`], but the new items start out with a height hint, the way
+    /// [`Self::with_uniform_item_height`] hints every item: the scrollbar and scroll positions
+    /// account for them before they are first rendered, and their real heights replace the
+    /// hint once they are.
+    ///
+    /// Unlike calling [`Self::with_uniform_item_height`] after a splice, this touches only the
+    /// spliced range, so the other items keep their measurements and the cost does not grow
+    /// with the length of the list.
+    pub fn splice_with_size_hint(&self, old_range: Range<usize>, count: usize, height: Pixels) {
+        let size_hint = Size {
+            width: px(0.),
+            height,
+        };
+        self.splice_items(old_range, (0..count).map(|_| None), Some(size_hint))
+    }
+
+    fn splice_items(
+        &self,
+        old_range: Range<usize>,
+        focus_handles: impl IntoIterator<Item = Option<FocusHandle>>,
+        size_hint: Option<Size<Pixels>>,
+    ) {
         let state = &mut *self.0.borrow_mut();
 
         let mut old_items = state.items.cursor::<Count>(());
@@ -509,7 +534,7 @@ impl ListState {
             focus_handles.into_iter().map(|focus_handle| {
                 spliced_count += 1;
                 ListItem::Unmeasured {
-                    size_hint: None,
+                    size_hint,
                     focus_handle,
                 }
             }),
@@ -2114,6 +2139,54 @@ mod test {
             view.into_any_element()
         });
         assert_eq!(state.max_offset_for_scrollbar().y, px(300.));
+    }
+
+    #[gpui::test]
+    fn test_splice_with_size_hint(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+
+        let state = ListState::new(4, crate::ListAlignment::Top, px(0.));
+
+        struct TestView(ListState);
+        impl Render for TestView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.0.clone(), |_, _, _| {
+                    div().h(px(50.)).w_full().into_any()
+                })
+                .w_full()
+                .h_full()
+            }
+        }
+
+        let view = cx.update(|_, cx| cx.new(|_| TestView(state.clone())));
+
+        // All 4 items fit the 200px viewport and are measured.
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(200.)), |_, _| {
+            view.clone().into_any_element()
+        });
+        assert_eq!(state.max_offset_for_scrollbar().y, px(0.));
+
+        // 96 more items, hinted at 40px each: they count before they are rendered
+        // (4 * 50 + 96 * 40 - 200), and the first 4 keep their measured heights.
+        state.splice_with_size_hint(4..4, 96, px(40.));
+        assert_eq!(state.item_count(), 100);
+        assert_eq!(state.max_offset_for_scrollbar().y, px(3840.));
+        assert_eq!(
+            state.bounds_for_item(1).map(|bounds| bounds.size.height),
+            Some(px(50.))
+        );
+
+        // A plain splice gives its items no height until they are rendered.
+        state.splice(4..100, 96);
+        assert_eq!(state.max_offset_for_scrollbar().y, px(0.));
+
+        // Replacing a range in the middle hints only that range.
+        state.splice_with_size_hint(1..3, 1, px(40.));
+        assert_eq!(state.item_count(), 99);
+        assert_eq!(
+            state.bounds_for_item(0).map(|bounds| bounds.size.height),
+            Some(px(50.))
+        );
     }
 
     #[gpui::test]
